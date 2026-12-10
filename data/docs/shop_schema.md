@@ -1,7 +1,11 @@
 # Demo shop database
 
-A small e-commerce database. Dates are stored as text in ISO format (YYYY-MM-DD), so
+A small e-commerce database.
+
+Dates: in the SQLite copy they are text in ISO format (YYYY-MM-DD), so
 `strftime('%Y', order_date)` gives the year and `substr(order_date, 1, 7)` gives the month.
+In the Postgres copy they are `date` columns, so use `EXTRACT(YEAR FROM order_date)` and
+`to_char(order_date, 'YYYY-MM')`. Prices are `numeric` in Postgres.
 
 ## Table customers
 

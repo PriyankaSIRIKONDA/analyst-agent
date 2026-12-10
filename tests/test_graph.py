@@ -6,12 +6,16 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
 from analyst_agent.graph import (
+    NOT_IN_DOCS_ANSWER,
     OFF_TOPIC_ANSWER,
     GraphAgent,
     GraphLimits,
     dry_run_sql,
+    is_weak,
+    merge_hits,
     rank_tables,
     turn_input,
+    valid_citations,
 )
 from analyst_agent.llm import FakeLLM, LLMResponse, tool_turn
 from analyst_agent.mcp_tools import MCPTools
@@ -29,11 +33,17 @@ def answer(text):
     return tool_turn(("final_answer", {"answer": text}))
 
 
-def fake(router=(), writer=(), explainer=()):
+def rewrite(query="items"):
+    return tool_turn(("search_query", {"query": query}))
+
+
+def fake(router=(), writer=(), explainer=(), rewriter=None):
+    """Scripted models. The rewriter is only called when a docs search finds nothing."""
     return {
         "router": FakeLLM(list(router)),
         "sql_writer": FakeLLM(list(writer)),
         "explainer": FakeLLM(list(explainer)),
+        "rewriter": FakeLLM(list(rewriter) if rewriter is not None else [rewrite()] * 10),
     }
 
 
@@ -192,3 +202,59 @@ def test_helpers():
     ]
     assert rank_tables("x", ["a", "b"], 5) == ["a", "b"]
     assert turn_input("q")["status"] == "running" and "history" not in turn_input("q")
+
+
+# ------------------------------------------------------------------ documents (agentic RAG)
+
+
+def cite(text, *ids):
+    return tool_turn(("final_answer", {"answer": text, "citations": list(ids)}))
+
+
+def test_docs_route_answers_from_documents_without_sql(db, docs_file):
+    llms = fake([route("docs")], [], [cite("Revenue is the sum of price.", "docs.md#2")])
+    (result,) = ask(db, docs_file, llms, ["What does revenue mean?"])
+    assert result.status == "ok" and result.route == "docs"
+    assert result.answer.sql == "" and result.answer.citations == ["docs.md#2"]
+    assert [c["name"] for c in result.tool_calls] == ["search_docs"]
+    assert llms["sql_writer"].calls == []
+
+
+def test_docs_answer_with_only_made_up_citations_is_not_trusted(db, docs_file):
+    llms = fake([route("docs")], [], [cite("Refunds take 90 days.", "refunds.md#0")])
+    (result,) = ask(db, docs_file, llms, ["What does revenue mean?"])
+    assert result.answer.answer == NOT_IN_DOCS_ANSWER and result.answer.citations == []
+
+
+def test_nothing_found_rewrites_the_query_once_then_gives_up(db, docs_file):
+    rewriter = [rewrite("zzz qqq")]
+    llms = fake([route("docs")], [], [], rewriter=rewriter)
+    (result,) = ask(db, docs_file, llms, ["Do you ship to Mars?"])
+    searches = [c["arguments"]["query"] for c in result.tool_calls if c["name"] == "search_docs"]
+    assert searches == ["Do you ship to Mars?", "zzz qqq"]
+    assert result.answer.answer == NOT_IN_DOCS_ANSWER
+    assert llms["explainer"].calls == []  # nothing found: no model call to answer
+
+
+def test_sql_writer_sees_cited_docs_and_explainer_citations_are_checked(db, docs_file):
+    writer = [write("SELECT SUM(price) FROM items")]
+    llms = fake([route()], writer, [cite("Revenue is 315.", "docs.md#2", "nope.md#1")])
+    (result,) = ask(db, docs_file, llms, ["What is the revenue?"])
+    prompt = llms["sql_writer"].calls[0][1]["content"]
+    assert "[docs.md#2]" in prompt and "SQLite" in llms["sql_writer"].calls[0][0]["content"]
+    assert result.answer.citations == ["docs.md#2"]
+
+
+def test_docs_route_without_a_docs_store_is_off_topic(db):
+    llms = fake([route("docs")])
+    (result,) = ask(db, None, llms, ["What is the refund policy?"])
+    assert result.status == "off_topic"
+
+
+def test_merge_hits_and_weak_checks():
+    old = [{"id": "a", "text": "x", "similarity": 0.9}]
+    new = [{"id": "a", "text": "x"}, {"id": "b", "text": "y"}]
+    assert [h["id"] for h in merge_hits(old, new, 5)] == ["a", "b"]
+    assert is_weak([], 0.3) and is_weak([{"id": "a", "similarity": 0.1}], 0.3)
+    assert not is_weak([{"id": "a", "similarity": None}], 0.3)  # BM25: a hit is a hit
+    assert valid_citations(["[a]", "a", "zz", 3], old) == ["a"]

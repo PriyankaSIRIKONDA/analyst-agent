@@ -27,7 +27,7 @@ def test_tools_go_through_the_mcp_server(db, docs_file, transport):
     tools = getattr(MCPTools, transport)(db.path, docs_file)
     names, listed, count, delete, unknown = run(calls(tools))
     assert names == ["describe_table", "list_tables", "run_sql", "search_docs"]
-    assert listed == {"ok": True, "tables": ["items"]}
+    assert listed == {"ok": True, "tables": ["items"], "dialect": "sqlite"}
     assert count["ok"] and count["rows"] == [[20]]
     assert delete["ok"] is False and "Only SELECT" in delete["error"]
     assert unknown == {"ok": False, "error": "Unknown tool: drop_everything"}

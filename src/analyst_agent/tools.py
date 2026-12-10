@@ -32,10 +32,17 @@ def split_docs(markdown: str) -> list[str]:
 
 
 class DocsIndex:
-    """Keyword search over doc chunks, scored with BM25 (no embeddings in v0)."""
+    """Keyword search over doc chunks, scored with BM25. The in-memory fallback of the
+    pgvector store (rag.py), used with SQLite and when no Postgres is configured."""
 
-    def __init__(self, chunks: list[str], k1: float = 1.5, b: float = 0.75):
+    kind = "bm25"
+
+    def __init__(
+        self, chunks: list[str], k1: float = 1.5, b: float = 0.75, ids: list[str] | None = None
+    ):
         self.chunks = chunks
+        # ids let an answer cite a chunk: "file.md#3" when read from files, else the position
+        self.ids = ids if ids is not None else [str(i) for i in range(len(chunks))]
         self.k1 = k1
         self.b = b
         self.term_counts = [Counter(tokenize(c)) for c in chunks]
@@ -48,7 +55,18 @@ class DocsIndex:
 
     @classmethod
     def from_file(cls, path: str | Path) -> DocsIndex:
-        return cls(split_docs(Path(path).read_text(encoding="utf-8")))
+        """One markdown file, or every .md file under a folder."""
+        # Same chunker and ids as the pgvector store, so a citation names the same section
+        # whichever store answered.
+        from analyst_agent.rag import chunk_markdown, doc_files
+
+        chunks, ids = [], []
+        for file in doc_files(path):
+            for chunk in chunk_markdown(file.read_text(encoding="utf-8"), file.name):
+                text = f"{chunk.heading}\n{chunk.content}" if chunk.heading else chunk.content
+                chunks.append(text)
+                ids.append(chunk.chunk_id)
+        return cls(chunks, ids=ids)
 
     def _idf(self, term: str) -> float:
         n = len(self.chunks)
@@ -72,7 +90,9 @@ class DocsIndex:
         scored = [(self.score(terms, i), i) for i in range(len(self.chunks))]
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [
-            {"score": round(s, 3), "text": self.chunks[i]} for s, i in scored[:top_k] if s > 0
+            {"id": self.ids[i], "score": round(s, 3), "text": self.chunks[i]}
+            for s, i in scored[:top_k]
+            if s > 0
         ]
 
 
@@ -107,13 +127,25 @@ SEARCH_DOCS_SCHEMA = function_schema(
     {"query": {"type": "string", "description": "Keywords to look for."}},
     ["query"],
 )
-RUN_SQL_SCHEMA = function_schema(
-    "run_sql",
-    f"Run one read-only SQLite SELECT query. At most {MODEL_ROW_LIMIT} rows are returned. "
-    "If it fails, the error message is returned so you can fix the query.",
-    {"sql": {"type": "string", "description": "A single SELECT or WITH query."}},
-    ["sql"],
-)
+DIALECT_NAMES = {"sqlite": "SQLite", "postgres": "PostgreSQL"}
+
+
+def dialect_name(db) -> str:
+    """'SQLite' or 'PostgreSQL', for prompts and tool descriptions."""
+    return DIALECT_NAMES.get(getattr(db, "dialect", "sqlite"), "SQL")
+
+
+def run_sql_schema(dialect: str = "SQLite") -> dict:
+    return function_schema(
+        "run_sql",
+        f"Run one read-only {dialect} SELECT query. At most {MODEL_ROW_LIMIT} rows are "
+        "returned. If it fails, the error message is returned so you can fix the query.",
+        {"sql": {"type": "string", "description": "A single SELECT or WITH query."}},
+        ["sql"],
+    )
+
+
+RUN_SQL_SCHEMA = run_sql_schema()
 
 
 # ------------------------------------------------------------------------ toolbox
@@ -139,8 +171,8 @@ class ToolBox:
 
     def __init__(
         self,
-        db: Database,
-        docs: DocsIndex | None = None,
+        db: Database,  # or pg_db.PostgresDatabase: same methods
+        docs: DocsIndex | None = None,  # or rag.PgVectorStore: anything with .search()
         model_row_limit: int = MODEL_ROW_LIMIT,
         sql_timeout_s: float = DEFAULT_TIMEOUT_S,
     ):
@@ -154,18 +186,25 @@ class ToolBox:
         schemas = [LIST_TABLES_SCHEMA, DESCRIBE_TABLE_SCHEMA]
         if self.docs is not None:
             schemas.append(SEARCH_DOCS_SCHEMA)
-        schemas.append(RUN_SQL_SCHEMA)
+        schemas.append(run_sql_schema(dialect_name(self.db)))
         return schemas
 
     def call(self, name: str, arguments: dict) -> dict:
         """Run the tool called `name`. Unknown tools or bad arguments give an error dict."""
         try:
             if name == "list_tables":
-                return {"ok": True, "tables": self.db.list_tables()}
+                return {
+                    "ok": True,
+                    "tables": self.db.list_tables(),
+                    "dialect": getattr(self.db, "dialect", "sqlite"),
+                }
             if name == "describe_table":
                 return self._describe_table(arguments["table"])
             if name == "search_docs" and self.docs is not None:
-                return {"ok": True, "results": self.docs.search(arguments["query"])}
+                out = {"ok": True, "results": self.docs.search(arguments["query"])}
+                if getattr(self.docs, "min_similarity", None) is not None:
+                    out["min_similarity"] = self.docs.min_similarity  # weak-match bar
+                return out
             if name == "run_sql":
                 return self._run_sql(arguments["sql"])
         except KeyError as exc:

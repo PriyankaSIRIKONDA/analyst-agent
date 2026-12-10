@@ -67,6 +67,8 @@ def _deny_writes(action: int, *_args) -> int:
 class Database:
     """A SQLite database that can only be read."""
 
+    dialect = "sqlite"
+
     def __init__(self, path: str | Path):
         self.path = Path(path).resolve()
         if not self.path.exists():

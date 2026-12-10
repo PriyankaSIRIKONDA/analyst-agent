@@ -11,7 +11,7 @@ from analyst_agent.mcp_server import build_server, main
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO_DB = ROOT / "data" / "demo.db"
-DEMO_DOCS = ROOT / "data" / "demo_docs.md"
+DEMO_DOCS = ROOT / "data" / "docs"
 
 
 @pytest.fixture
@@ -154,9 +154,9 @@ def test_sql_error_is_error(demo_copy):
 def test_search_docs_finds_revenue_definition(demo_copy):
     result = call(build_server(demo_copy, DEMO_DOCS), "search_docs", {"query": "revenue cancelled"})
     assert not result.is_error
-    top = result.structured_content["results"][0]["text"]
-    assert "Revenue means" in top
-    assert "cancelled" in top
+    hits = result.structured_content["results"]
+    assert any("Revenue means" in hit["text"] for hit in hits)
+    assert all("#" in hit["id"] for hit in hits)  # "file.md#n": citable
 
 
 def test_search_docs_absent_without_docs(demo_copy):

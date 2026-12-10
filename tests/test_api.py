@@ -23,6 +23,8 @@ def good_llms(n=1):
                                       "tables_used": ["items"]}))] * n
         ),
         "explainer": FakeLLM([tool_turn(("final_answer", {"answer": "20 items"}))] * n),
+        # used only when a docs search finds nothing for the question
+        "rewriter": FakeLLM([tool_turn(("search_query", {"query": "items"}))] * n),
     }
 
 
@@ -57,7 +59,7 @@ def test_ask_returns_structured_answer(make_client):
     assert response.status_code == 200
     body = response.json()
     assert body["answer"] == {"answer": "20 items", "sql": "SELECT COUNT(*) FROM items",
-                              "tables_used": ["items"]}
+                              "tables_used": ["items"], "citations": []}
     assert body["status"] == "ok" and body["request_id"] == "req-1"
     assert response.headers["X-Request-ID"] == "req-1"
     assert len(body["thread_id"]) == 32

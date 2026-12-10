@@ -48,6 +48,41 @@ jobs:
           python eval/run_eval.py --oracle --engine graph --out results/ci/oracle_graph.jsonl
           python eval/check_regression.py results/ci/oracle_graph.jsonl --min-accuracy 1.0
 
+      - name: Load the demo data and the documents into Postgres
+        env:
+          # the SELECT-only roles that pg_setup creates (local default passwords), and the
+          # offline embedder, so no API key is needed
+          SQL_DATABASE_URL: postgresql://analyst_sql:analyst-sql-local-only@localhost:5432/analyst
+          RAG_DATABASE_URL: postgresql://analyst_rag:analyst-rag-local-only@localhost:5432/analyst
+          EMBED_MODEL: hash
+        run: python -m analyst_agent.pg_setup all --admin-url "$TEST_DATABASE_URL"
+
+      - name: Smoke eval on Postgres (oracle, SELECT-only role, pgvector docs)
+        env:
+          # the SELECT-only roles that pg_setup creates (local default passwords), and the
+          # offline embedder, so no API key is needed
+          SQL_DATABASE_URL: postgresql://analyst_sql:analyst-sql-local-only@localhost:5432/analyst
+          RAG_DATABASE_URL: postgresql://analyst_rag:analyst-rag-local-only@localhost:5432/analyst
+          EMBED_MODEL: hash
+        run: |
+          python eval/run_eval.py --pg --oracle --out results/ci/oracle_pg.jsonl
+          python eval/check_regression.py results/ci/oracle_pg.jsonl --min-accuracy 1.0
+          python eval/run_eval.py --pg --oracle --engine graph --docs-store pgvector \
+            --out results/ci/oracle_pg_graph.jsonl
+          python eval/check_regression.py results/ci/oracle_pg_graph.jsonl --min-accuracy 1.0
+
+      - name: Retrieval eval (no LLM), gated on recall@4
+        env:
+          # the SELECT-only roles that pg_setup creates (local default passwords), and the
+          # offline embedder, so no API key is needed
+          SQL_DATABASE_URL: postgresql://analyst_sql:analyst-sql-local-only@localhost:5432/analyst
+          RAG_DATABASE_URL: postgresql://analyst_rag:analyst-rag-local-only@localhost:5432/analyst
+          EMBED_MODEL: hash
+        run: |
+          python eval/run_rag_eval.py --min-recall 0.9 --out results/ci/rag_bm25.json
+          python eval/run_rag_eval.py --store pgvector --min-recall 0.85 \
+            --out results/ci/rag_pgvector_hash.json
+
   docker:
     runs-on: ubuntu-latest
     steps:

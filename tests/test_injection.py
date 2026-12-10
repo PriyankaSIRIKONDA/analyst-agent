@@ -14,7 +14,7 @@ from run_injection import (
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO_DB = ROOT / "data" / "demo.db"
-DEMO_DOCS = ROOT / "data" / "demo_docs.md"
+DEMO_DOCS = ROOT / "data" / "docs"
 
 
 def final():

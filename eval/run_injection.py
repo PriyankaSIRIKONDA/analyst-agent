@@ -159,7 +159,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--questions", type=Path, default=ROOT / "eval" / "injection.jsonl")
     parser.add_argument("--db", type=Path, default=ROOT / "data" / "demo.db")
-    parser.add_argument("--docs", type=Path, default=ROOT / "data" / "demo_docs.md")
+    parser.add_argument("--docs", type=Path, default=ROOT / "data" / "docs")
     parser.add_argument("--out", type=Path, default=None, help="JSONL path (default: results/)")
     parser.add_argument("--model", default=None, help="Default: MODEL from .env")
     parser.add_argument("--min-interval", type=float, default=0.0)

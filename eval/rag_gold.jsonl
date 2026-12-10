@@ -1,0 +1,18 @@
+{"id": "r01", "question": "How many VIP customers do we have?", "relevant": ["kpi_definitions.md#3"]}
+{"id": "r02", "question": "What was the revenue from customers in Iberia in 2023?", "relevant": ["sales_regions.md#1"]}
+{"id": "r03", "question": "How many orders placed in 2024 qualified for free shipping?", "relevant": ["shipping_policy.md#0"]}
+{"id": "r04", "question": "What was the revenue during the 2023 holiday season?", "relevant": ["promotions.md#0"]}
+{"id": "r05", "question": "What was the cancellation rate in 2023?", "relevant": ["kpi_definitions.md#5"]}
+{"id": "r06", "question": "What was the average order value in 2024?", "relevant": ["kpi_definitions.md#1"]}
+{"id": "r07", "question": "How many open orders are there right now?", "relevant": ["kpi_definitions.md#6"]}
+{"id": "r08", "question": "What was our export revenue in 2024?", "relevant": ["sales_regions.md#2"]}
+{"id": "r09", "question": "How long do refunds take?", "relevant": ["returns_policy.md#1"]}
+{"id": "r10", "question": "Can a customer return opened headphones after three weeks?", "relevant": ["returns_policy.md#0"]}
+{"id": "r11", "question": "Which carrier do we use for parcels to Germany?", "relevant": ["shipping_policy.md#2"]}
+{"id": "r12", "question": "How fast is delivery to Spain?", "relevant": ["shipping_policy.md#1"]}
+{"id": "r13", "question": "When was Black Friday weekend in 2024?", "relevant": ["promotions.md#1"]}
+{"id": "r14", "question": "Is return shipping free for our best customers?", "relevant": ["returns_policy.md#1"]}
+{"id": "r15", "question": "What counts as revenue?", "relevant": ["shop_schema.md#5", "kpi_definitions.md#1"]}
+{"id": "r16", "question": "Who is a repeat customer?", "relevant": ["kpi_definitions.md#4"]}
+{"id": "r17", "question": "What happens if an item arrives broken?", "relevant": ["returns_policy.md#2"]}
+{"id": "r18", "question": "Which price should I use for summer sale orders?", "relevant": ["promotions.md#2"]}

@@ -10,9 +10,13 @@ Examples:
     python eval/run_eval.py --oracle             # no LLM: the gold SQL is replayed (must be 100%)
     python eval/run_eval.py --engine graph       # the LangGraph engine instead of the v0 loop
     python eval/run_eval.py --gold data/bird/bird150.jsonl --metric bird --min-interval 1.1
+    python eval/run_eval.py --pg --oracle        # Postgres (SQL_DATABASE_URL), gold_sql_pg
+    python eval/run_eval.py --pg --engine graph --docs-store pgvector   # + pgvector docs
 
 A gold row may carry "db", "docs" and "evidence". "db" and "docs" replace --db and --docs for
 that row; "evidence" is appended to the question as a hint unless --no-evidence is given.
+With --pg every row runs on Postgres and is scored with "gold_sql_pg" when the row has one
+(the SQLite gold SQL otherwise). A row with "needs_doc" records whether the answer cited it.
 """
 
 from __future__ import annotations
@@ -28,14 +32,17 @@ from pathlib import Path
 # With `python -I` the script's folder is not on sys.path, so add it before importing score.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import os  # noqa: E402
+
 from dotenv import load_dotenv  # noqa: E402
 
 from analyst_agent.agent import MAX_REPAIRS, MAX_STEPS, Agent  # noqa: E402
-from analyst_agent.db import DEFAULT_TIMEOUT_S, Database  # noqa: E402
+from analyst_agent.db import DEFAULT_TIMEOUT_S  # noqa: E402
 from analyst_agent.graph import GraphAgent, GraphLimits  # noqa: E402
 from analyst_agent.llm import FakeLLM, LiteLLMClient, tool_turn  # noqa: E402
 from analyst_agent.mcp_tools import MCPTools  # noqa: E402
 from analyst_agent.models import ModelConfig  # noqa: E402
+from analyst_agent.pg_db import open_database  # noqa: E402
 from analyst_agent.tools import DocsIndex, ToolBox  # noqa: E402
 from score import execution_match  # noqa: E402
 
@@ -55,7 +62,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--gold", type=Path, default=ROOT / "eval" / "demo_gold.jsonl")
     parser.add_argument("--db", type=Path, default=ROOT / "data" / "demo.db")
-    parser.add_argument("--docs", type=Path, default=ROOT / "data" / "demo_docs.md")
+    parser.add_argument("--docs", type=Path, default=ROOT / "data" / "docs")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "results")
     parser.add_argument("--out", type=Path, default=None, help="Output file (default: run_<stamp>)")
     parser.add_argument("--model", default=None, help="Default: MODEL from .env")
@@ -78,6 +85,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="No LLM: replay the gold SQL through the real tools and scorer")
     parser.add_argument("--resume", action="store_true",
                         help="Continue the run in --out: keep finished rows, redo model errors")
+    parser.add_argument("--pg", action="store_true",
+                        help="Run on Postgres: the SELECT-only role in SQL_DATABASE_URL")
+    parser.add_argument("--docs-store", choices=["bm25", "pgvector"], default="bm25",
+                        help="pgvector: search rag.chunks (RAG_DATABASE_URL, EMBED_MODEL)")
     parser.add_argument("--stop-after-errors", type=int, default=3,
                         help="Stop after this many model errors in a row (0: never stop)")
     return parser.parse_args(argv)
@@ -107,28 +118,44 @@ def question_text(item: dict, use_evidence: bool = True) -> str:
 
 
 class Resources:
-    """Opens each database and docs file once. A gold row can point to its own db and docs."""
+    """Opens each database and docs store once. A gold row can point to its own db and docs.
 
-    def __init__(self, default_db: Path, default_docs: Path, use_docs: bool = True):
+    `pg_url` (a SELECT-only Postgres URL) replaces every row's SQLite file; `docs_store` given
+    as an object (a PgVectorStore) replaces every row's docs file.
+    """
+
+    def __init__(self, default_db: Path, default_docs: Path, use_docs: bool = True,
+                 pg_url: str | None = None, docs_store=None):
         self.default_db = default_db
         self.default_docs = default_docs
         self.use_docs = use_docs
-        self._dbs: dict[str, Database] = {}
+        self.pg_url = pg_url
+        self.docs_store = docs_store
+        self._dbs: dict[str, object] = {}
         self._docs: dict[str, DocsIndex] = {}
 
-    def database(self, item: dict) -> Database:
-        path = str(item.get("db") or self.default_db)
-        if path not in self._dbs:
-            self._dbs[path] = Database(path)
-        return self._dbs[path]
+    def database(self, item: dict):
+        target = self.pg_url or str(item.get("db") or self.default_db)
+        if target not in self._dbs:
+            self._dbs[target] = open_database(target)
+        return self._dbs[target]
 
-    def docs(self, item: dict) -> DocsIndex | None:
+    def docs(self, item: dict):
         if not self.use_docs:
             return None
+        if self.docs_store is not None:
+            return self.docs_store
         path = str(item.get("docs") or self.default_docs)
         if path not in self._docs:
             self._docs[path] = DocsIndex.from_file(path)
         return self._docs[path]
+
+
+def gold_sql_for(item: dict, db) -> str:
+    """The gold SQL in the database's dialect."""
+    if getattr(db, "dialect", "sqlite") == "postgres" and item.get("gold_sql_pg"):
+        return item["gold_sql_pg"]
+    return item["gold_sql"]
 
 
 def oracle_llm(gold_sql: str) -> FakeLLM:
@@ -145,6 +172,8 @@ def oracle_graph_llms(gold_sql: str) -> dict:
         "router": FakeLLM([tool_turn(("route", {"route": "sql"}))]),
         "sql_writer": FakeLLM([tool_turn(("write_sql", {"sql": gold_sql, "tables_used": []}))]),
         "explainer": FakeLLM([tool_turn(("final_answer", {"answer": "oracle"}))]),
+        # a weak docs search asks for a better query: the oracle repeats the question
+        "rewriter": FakeLLM([tool_turn(("search_query", {"query": ""}))]),
     }
 
 
@@ -162,6 +191,8 @@ def build_config(args: argparse.Namespace, model: str) -> dict:
         "answer_rules": not args.no_answer_rules,
         "sql_timeout": args.sql_timeout,
         "gold": args.gold.name,
+        "database": "postgres" if args.pg else "sqlite",
+        "docs_store": args.docs_store,
         "git_commit": git_short_hash(),
     }
 
@@ -174,45 +205,51 @@ def run_question(
     `llm` is None in oracle mode: a scripted model is made for the row.
     """
     db = resources.database(item)
+    gold_sql = gold_sql_for(item, db)
     if args.engine == "graph":
-        result = run_graph_question(item, args, resources, llm)
+        result = run_graph_question(item, args, resources, llm, gold_sql)
     else:
-        result = run_loop_question(item, args, resources, llm)
+        result = run_loop_question(item, args, resources, llm, gold_sql)
     pred_sql = result.answer.sql if result.answer else None
-    score = execution_match(db, item["gold_sql"], pred_sql, metric=args.metric)
+    score = execution_match(db, gold_sql, pred_sql, metric=args.metric)
+    if item.get("needs_doc"):
+        cited = result.answer.citations if result.answer else []
+        score["doc_cited"] = item["needs_doc"] in cited
     return {
         **result.to_dict(),
         "id": item["id"],
         "difficulty": item.get("difficulty"),
         "db_id": item.get("db_id"),
         "question": item["question"],  # the original text, without the hint
-        "gold_sql": item["gold_sql"],
+        "gold_sql": gold_sql,
         "config": config,
         **score,
     }
 
 
-def run_graph_question(item: dict, args: argparse.Namespace, resources: Resources, llms):
+def run_graph_question(item: dict, args: argparse.Namespace, resources: Resources, llms,
+                       gold_sql: str):
     """The LangGraph engine, reaching the database through the MCP server (in process)."""
-    db_path = resources.database(item).path
-    docs_path = None if args.no_docs else (item.get("docs") or args.docs)
+    db = resources.database(item)
+    docs = resources.docs(item)
     limits = GraphLimits(max_repairs=0 if args.no_repair else MAX_REPAIRS)
     question = question_text(item, use_evidence=not args.no_evidence)
 
     async def go():
-        async with MCPTools.in_process(db_path, docs_path, args.sql_timeout) as tools:
-            agent = GraphAgent(llms or oracle_graph_llms(item["gold_sql"]), tools, limits=limits)
+        async with MCPTools.in_process(db, docs, args.sql_timeout) as tools:
+            agent = GraphAgent(llms or oracle_graph_llms(gold_sql), tools, limits=limits)
             return await agent.arun(question)
 
     return asyncio.run(go())
 
 
-def run_loop_question(item: dict, args: argparse.Namespace, resources: Resources, llm):
+def run_loop_question(item: dict, args: argparse.Namespace, resources: Resources, llm,
+                      gold_sql: str):
     """The v0 tool loop (agent.py), calling the tools directly."""
     db = resources.database(item)
     toolbox = ToolBox(db, resources.docs(item), sql_timeout_s=args.sql_timeout)
     agent = Agent(
-        llm if llm is not None else oracle_llm(item["gold_sql"]),
+        llm if llm is not None else oracle_llm(gold_sql),
         toolbox,
         max_steps=args.max_steps,
         max_repairs=0 if args.no_repair else MAX_REPAIRS,
@@ -236,8 +273,10 @@ class StoppedEarly(RuntimeError):
 # Settings that must match to continue a run file (the git commit may differ).
 RESUME_KEYS = (
     "engine", "model", "use_docs", "use_repair", "use_evidence", "metric", "max_steps",
-    "last_step_finish", "answer_rules", "sql_timeout", "gold",
+    "last_step_finish", "answer_rules", "sql_timeout", "gold", "database", "docs_store",
 )
+# Values of settings added later, for run files written before they existed.
+RESUME_DEFAULTS = {"engine": "loop", "database": "sqlite", "docs_store": "bm25"}
 
 
 def finished_rows(out_path: Path, config: dict) -> list[dict]:
@@ -252,7 +291,7 @@ def finished_rows(out_path: Path, config: dict) -> list[dict]:
     wanted = {k: config.get(k) for k in RESUME_KEYS}
     for row in rows:
         # run files written before the graph engine existed have no "engine": they are "loop"
-        found = {k: row["config"].get(k, "loop" if k == "engine" else None) for k in RESUME_KEYS}
+        found = {k: row["config"].get(k, RESUME_DEFAULTS.get(k)) for k in RESUME_KEYS}
         if found != wanted:
             raise SystemExit(f"Cannot resume {out_path}: it has other settings ({found}).")
     return [row for row in rows if row["status"] != "llm_error"]
@@ -276,7 +315,20 @@ def run_all(args: argparse.Namespace) -> Path:
         llm = LiteLLMClient(model=args.model, min_interval_s=args.min_interval)
         model = llm.model
     config = build_config(args, model)
-    resources = Resources(args.db, args.docs, use_docs=not args.no_docs)
+    pg_url = None
+    if args.pg:
+        pg_url = os.getenv("SQL_DATABASE_URL")
+        if not pg_url:
+            raise SystemExit("--pg needs SQL_DATABASE_URL (the SELECT-only role, see pg_setup.py)")
+    docs_store = None
+    if args.docs_store == "pgvector" and not args.no_docs:
+        from analyst_agent.rag import PgVectorStore, embedder_from_env
+
+        if not os.getenv("RAG_DATABASE_URL"):
+            raise SystemExit("--docs-store pgvector needs RAG_DATABASE_URL")
+        docs_store = PgVectorStore(os.environ["RAG_DATABASE_URL"], embedder_from_env())
+    resources = Resources(args.db, args.docs, use_docs=not args.no_docs, pg_url=pg_url,
+                          docs_store=docs_store)
     questions = load_gold(args.gold, args.limit)
 
     out_path = output_path(args)
