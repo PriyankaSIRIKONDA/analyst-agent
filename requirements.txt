@@ -16,3 +16,5 @@ langgraph-checkpoint-postgres==3.2.1
 psycopg[binary,pool]==3.3.9
 psycopg-pool==3.3.3
 langfuse==5.2.0
+# Postgres text-to-SQL guard (pg_db.py)
+sqlglot==30.40.0
