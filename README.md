@@ -17,14 +17,21 @@ confidence intervals, so the claim "it works" comes with a number and its uncert
   ran, because the database layer refuses everything except reads.
 - **Cost:** with `gemini-3.5-flash-lite`, the median is 27 s per BIRD question (20 s on the demo set), at
   about US$0.004 (US$0.002) at list price. The runs here used the free tier.
-- **Stack:** Python, LangGraph, LiteLLM, MCP, SQLite (data), Postgres + pgvector (memory), FastAPI,
-  Langfuse, Docker, pytest (188 tests in CI).
+- **Stack:** Python, LangGraph, LiteLLM, MCP, Postgres (data, SELECT-only role) or SQLite,
+  pgvector (document search), FastAPI, Langfuse, Docker, pytest (272 tests in CI, Postgres
+  included).
 
 Status: v1 in progress. Week 1 adds a LangGraph engine next to the v0 loop (see
 [LangGraph engine](#langgraph-engine)): router, SQL writer, SQL checker, executor and explainer, a
 Postgres checkpointer for conversations, step/time/retry limits, the MCP server as the only path to
 the data, per-node models, and an API with keys and rate limits. The v0 numbers below are for the
 v0 loop; the graph has passed the oracle run but not yet a real-model eval.
+
+Week 2 connects the graph to Postgres and adds retrieval over business documents (see
+[Postgres and document search](#postgres-and-document-search)): model-written SQL runs as a
+SELECT-only role behind a parser check, and the agent searches policies and KPI definitions in
+pgvector, rewrites a weak search once, answers policy questions from the documents alone and cites
+the sections it used. Retrieval has its own eval that runs in CI without an API key.
 
 Version 0: the agent, the guardrails, the harness, the tests and a read-only MCP server are in
 place, with real evaluations on 148 BIRD mini-dev questions and on the 20-question demo set
@@ -82,9 +89,11 @@ the SQL with its own large limit.
 
 ```
  question ─► router ──off_topic──► fixed reply
-               │ sql
-             schema        list_tables, describe_table, search_docs   (MCP, no LLM)
-               │
+               │ sql      └─docs──────────────┐
+             schema        list_tables, describe_table                (MCP, no LLM)
+               │                              ▼
+             retrieve ◄─► rewrite_query    search_docs; a weak match gets one rewritten query
+               │ sql                  └─docs─► doc_answer   answer from the documents, cited
           ┌► sql_writer    LLM writes one query (forced write_sql tool)
   repair  │    │
   (≤ 3)   ├─ sql_checker   SELECT/WITH check, then a dry run: SELECT * FROM (q) LIMIT 0
@@ -97,7 +106,7 @@ the SQL with its own large limit.
 - **Data access only through MCP.** `mcp_tools.py` is an MCP client of `mcp_server.py` (a stdio
   subprocess in the API, in-process in tests and evals, or `MCP_URL` for a running server), so the
   guardrails of `db.py` are the only path to the database for the graph too.
-- **Limits.** At most 12 node runs per question (`max_steps`, plus LangGraph's `recursion_limit` as a
+- **Limits.** At most 14 node runs per question (`max_steps`, plus LangGraph's `recursion_limit` as a
   backstop), at most 3 repairs, a timeout per node (20–45 s) and a `RetryPolicy` (3 attempts) for
   timeouts, MCP transport errors and provider errors such as rate limits. A node that still fails
   ends the run with `timeout`, `llm_error` or `tool_error` instead of crashing the request.
@@ -116,11 +125,83 @@ Run it on the demo questions and compare it with the v0 loop:
 .venv\Scripts\python eval\analyze.py results\run_graph.jsonl results\demo_full.jsonl
 ```
 
+## Postgres and document search
+
+**Text-to-SQL on Postgres.** With `SQL_DATABASE_URL` set, the MCP server reads Postgres instead of
+the SQLite file (`pg_db.py`, same `run_sql` contract, so the graph does not change). A query the
+model wrote has to get past five layers:
+
+1. **Parser check** (sqlglot, Postgres dialect): one statement, and it must be a query. Writes,
+   data-modifying CTEs, `SELECT INTO`, `FOR UPDATE`, `COPY`, `EXPLAIN`, system catalogs, other
+   schemas, and functions such as `pg_sleep`, `pg_read_file`, `dblink`, `set_config` are refused
+   with a reason the model can act on.
+2. **A SELECT-only login role** (`analyst_sql`) with USAGE and SELECT on the `shop` schema and
+   nothing else. The documents have their own role (`analyst_rag`, schema `rag`), and neither can
+   read the other's schema or the checkpoints.
+3. **`READ ONLY` transaction**, always rolled back (and `default_transaction_read_only` on the role).
+4. **`statement_timeout`, `lock_timeout` and a row cap.**
+5. **`search_path` pinned** to the data schema, so a bare table name can only mean a table there.
+
+The tests skip layer 1 on purpose and send `DELETE`, `INSERT`, `DROP` and multi-statement writes
+straight to the server: the role and the transaction still refuse them (`tests/test_postgres.py`).
+
+**Documents (agentic RAG).** `data/docs/` holds the business documents: KPI definitions (VIP
+customer, AOV, cancellation rate...), sales regions, shipping and returns policies, the promotions
+calendar, and the schema notes. `pg_setup docs` chunks them by heading, embeds them through LiteLLM
+(`gemini/gemini-embedding-001` at 768 dimensions by default, or `mistral/mistral-embed`) and stores
+them in `rag.chunks` with an HNSW vector index and a full-text index. `search_docs` runs both
+searches and merges them by reciprocal rank fusion. Each hit has an id such as
+`kpi_definitions.md#3`, so answers can cite it. Unchanged files are skipped when you re-ingest.
+
+In the graph, `retrieve` runs after `schema`. If the best match is weak (nothing found, or a cosine
+similarity under the embedder's bar), `rewrite_query` asks a model for a better keyword query once.
+Policy questions ("How long do refunds take?") go to `doc_answer`, which answers from the retrieved
+sections only. An id the model cites that was not retrieved is dropped, and a documents answer left
+with no real citation is replaced by "I could not find this in the company documents."
+
+Set it up (Compose does all of this for you, see [Docker](#docker)):
+
+```bash
+export DATABASE_URL=postgresql://analyst:<admin password>@localhost:5432/analyst
+export SQL_READER_PASSWORD=... RAG_READER_PASSWORD=... GEMINI_API_KEY=...
+python -m analyst_agent.pg_setup all      # roles, demo data into shop, docs into rag
+export SQL_DATABASE_URL=postgresql://analyst_sql:$SQL_READER_PASSWORD@localhost:5432/analyst
+export RAG_DATABASE_URL=postgresql://analyst_rag:$RAG_READER_PASSWORD@localhost:5432/analyst
+export DOCS_STORE=pgvector
+uvicorn analyst_agent.api:app
+```
+
+**Evals.** The demo gold set has 28 questions now: the 20 earlier ones (each with a Postgres version
+of its gold SQL where the dialects differ) and 8 that need a document to get right ("How many VIP
+customers do we have?", "What was our export revenue in 2024?"). A run records whether the answer
+cited that document (`doc_cited`).
+
+```bash
+python eval/run_eval.py --pg --engine graph --docs-store pgvector    # real model, Postgres
+python eval/run_rag_eval.py --store pgvector                          # retrieval only, no LLM
+```
+
+Retrieval on the 18 questions of `eval/rag_gold.jsonl`, top 4 (what the agent sees):
+
+| store | hit@1 | recall@4 | MRR |
+|---|---|---|---|
+| BM25, in memory | 0.89 | 0.94 | 0.92 |
+| pgvector + offline hash embedder | 0.83 | 0.94 | 0.89 |
+| pgvector + Gemini embeddings | not run yet (needs an API key) | | |
+
+Both stores miss "revenue from customers in Iberia": the region is defined in one line of
+`sales_regions.md`, and neither keyword matching nor hashed words connect it to "revenue". This is
+the case the query rewrite and semantic embeddings are for; the Gemini row will show whether they
+fix it. CI gates recall@4 at 0.90 (BM25) and 0.85 (pgvector, hash embedder).
+
 ## Repository layout
 
 ```
 src/analyst_agent/
     db.py       read-only connection, run_sql with guardrails
+    pg_db.py    the same for Postgres: sqlglot check, SELECT-only role, READ ONLY, timeouts
+    pg_setup.py roles, demo data and document ingest for Postgres
+    rag.py      chunking, embeddings (LiteLLM or offline), pgvector hybrid search
     tools.py    the four tools, their JSON schemas, BM25 docs search
     llm.py      LiteLLM wrapper and FakeLLM for tests
     agent.py    the v0 loop, repair budget, structured final answer, per-question statistics
@@ -134,7 +215,9 @@ src/analyst_agent/
     mcp_server.py  read-only MCP server over the same tools
 eval/
     make_demo_db.py   builds data/demo.db (e-commerce, fixed seed)
-    demo_gold.jsonl   20 questions with gold SQL
+    demo_gold.jsonl   28 questions with gold SQL (SQLite and Postgres), 8 that need a document
+    rag_gold.jsonl    18 questions with the document sections that answer them
+    run_rag_eval.py   retrieval eval: hit@1, recall@k, MRR (no LLM)
     run_eval.py       runs the agent on a gold file (demo or BIRD), or the oracle smoke test
     score.py          execution match, strict and BIRD metrics
     analyze.py        bootstrap CIs, paired comparison, status/failure/difficulty tables
@@ -143,7 +226,8 @@ eval/
     run_injection.py  runs them against a copy of the database and counts writes
     check_regression.py  compares a run with eval/baseline.json (or a minimum accuracy)
 data/
-    demo.db, demo_docs.md
+    demo.db
+    docs/       business documents: schema notes, KPI definitions, regions, policies, promotions
 Dockerfile, docker-compose.yml, .dockerignore
 .github/workflows/  ci.yml (tests, oracle smoke eval, docker), eval.yml (manual real eval)
 tests/              pytest (guardrails, scorer, agent loop with FakeLLM, loader, API, ...)
@@ -301,9 +385,11 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/ask -Headers @{'X-API-
 curl -X POST http://localhost:8000/ask -H 'X-API-Key: <key>' -H 'Content-Type: application/json' -d '{"question": "How many customers live in Germany?"}'
 ```
 
-Compose starts Postgres with pgvector (`pgvector/pgvector:pg17`, port 5432 on localhost only) and
-points the API's `DATABASE_URL` at it, so conversations survive restarts. pgvector is enabled now
-for the RAG store of week 2. The image contains `src/` and `data/` only and runs as a non-root user;
+Compose starts Postgres with pgvector (`pgvector/pgvector:pg17`, port 5432 on localhost only), then
+a one-shot `setup` service that creates the two SELECT-only roles, loads the demo data into the
+`shop` schema and ingests `data/docs` into `rag`. The API uses the admin URL only for checkpoints,
+and reads data and documents through the read-only roles. Set `EMBED_MODEL` (and its API key) in
+`.env` for real embeddings; without it Compose uses the offline hash embedder. The image contains `src/` and `data/` only and runs as a non-root user;
 `.env` is read at run time by Compose, never copied.
 
 ## Regression gate

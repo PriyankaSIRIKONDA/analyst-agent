@@ -64,7 +64,7 @@ def test_oracle_scores_every_demo_question_correct(tmp_path):
     args = parse_args(["--oracle", "--out", str(out)])
     assert run_all(args) == out
     rows = load_gold(out)
-    assert len(rows) == 20
+    assert len(rows) == 28
     assert all(r["correct"] for r in rows)
     assert {r["config"]["model"] for r in rows} == {"oracle"}
     assert set(rows[0]["config"]) >= {
@@ -115,8 +115,8 @@ def test_rows_use_their_own_database_and_docs(tmp_path):
     assert resources.database({}).path == default_db.resolve()
     assert resources.database(other).path == paths[1][0].resolve()
     assert resources.database(other) is resources.database(other)  # cached
-    assert "column b" in resources.docs(other).chunks[1]
-    assert "column a" in resources.docs({}).chunks[1]
+    assert "column b" in resources.docs(other).chunks[-1]
+    assert "column a" in resources.docs({}).chunks[-1]
     assert Resources(default_db, default_docs, use_docs=False).docs({}) is None
 
 

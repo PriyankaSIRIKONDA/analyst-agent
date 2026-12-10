@@ -1,5 +1,6 @@
 services:
-  # One Postgres for the app: LangGraph checkpoints now, the pgvector RAG store in week 2.
+  # One Postgres for the app: LangGraph checkpoints, the shop data (schema shop) and the
+  # pgvector document store (schema rag).
   postgres:
     image: pgvector/pgvector:pg17
     environment:
@@ -17,6 +18,23 @@ services:
       timeout: 5s
       retries: 10
 
+  # One-shot: read-only roles, the demo shop data and the document store. Safe to re-run.
+  setup:
+    build: .
+    command: ["python", "-m", "analyst_agent.pg_setup", "all"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://analyst:${POSTGRES_PASSWORD:-analyst-local-only}@postgres:5432/analyst
+      SQL_READER_PASSWORD: ${SQL_READER_PASSWORD:-analyst-sql-local-only}
+      RAG_READER_PASSWORD: ${RAG_READER_PASSWORD:-analyst-rag-local-only}
+      EMBED_MODEL: ${EMBED_MODEL:-hash}
+      EMBED_DIM: ${EMBED_DIM:-768}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   api:
     build: .
     ports:
@@ -25,10 +43,17 @@ services:
       - path: .env
         required: false
     environment:
+      # admin URL: checkpoints only
       DATABASE_URL: postgresql://analyst:${POSTGRES_PASSWORD:-analyst-local-only}@postgres:5432/analyst
+      # the agent's data and documents: SELECT-only roles
+      SQL_DATABASE_URL: postgresql://analyst_sql:${SQL_READER_PASSWORD:-analyst-sql-local-only}@postgres:5432/analyst
+      RAG_DATABASE_URL: postgresql://analyst_rag:${RAG_READER_PASSWORD:-analyst-rag-local-only}@postgres:5432/analyst
+      DOCS_STORE: pgvector
+      EMBED_MODEL: ${EMBED_MODEL:-hash}
+      EMBED_DIM: ${EMBED_DIM:-768}
     depends_on:
-      postgres:
-        condition: service_healthy
+      setup:
+        condition: service_completed_successfully
     healthcheck:
       test:
         - CMD
