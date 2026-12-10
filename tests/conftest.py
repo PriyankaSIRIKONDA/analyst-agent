@@ -8,6 +8,15 @@ from analyst_agent.db import Database
 from analyst_agent.tools import DocsIndex, ToolBox
 
 
+@pytest.fixture(autouse=True)
+def no_postgres_from_the_environment(monkeypatch):
+    """Tests choose their database explicitly. A SQL_DATABASE_URL or DOCS_STORE in the shell
+    (or a CI step) would otherwise switch the MCP server subprocess to Postgres."""
+    for name in ("SQL_DATABASE_URL", "RAG_DATABASE_URL", "DOCS_STORE", "EMBED_MODEL",
+                 "RAG_MIN_SIMILARITY"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def db(tmp_path) -> Database:
     """A database with one table `items` (id, name, price) holding 20 rows."""
