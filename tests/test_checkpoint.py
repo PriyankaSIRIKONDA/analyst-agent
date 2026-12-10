@@ -32,6 +32,7 @@ def test_postgres_thread_survives_a_restart(db, docs_file):
             "router": FakeLLM([tool_turn(("route", {"route": "sql"}))]),
             "sql_writer": FakeLLM([tool_turn(("write_sql", {"sql": sql, "tables_used": []}))]),
             "explainer": FakeLLM([tool_turn(("final_answer", {"answer": text}))]),
+            "rewriter": FakeLLM([tool_turn(("search_query", {"query": "items"}))]),
         }
 
     async def one_process(models, question):

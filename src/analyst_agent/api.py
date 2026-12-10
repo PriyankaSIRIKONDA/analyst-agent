@@ -8,8 +8,12 @@ At start-up the app opens, once:
 * Langfuse tracing when its keys are set,
 and builds the LangGraph agent with the models from models.py.
 
-Settings (environment or .env): DB_PATH, DOCS_PATH, MCP_URL, DATABASE_URL, MODEL*, API_KEYS,
-AUTH_DISABLED, RATE_LIMIT_PER_MINUTE, DAILY_QUERY_CAP, LANGFUSE_*.
+Settings (environment or .env): DB_PATH, DOCS_PATH, MCP_URL, DATABASE_URL, SQL_DATABASE_URL,
+DOCS_STORE, RAG_DATABASE_URL, EMBED_MODEL, EMBED_DIM, MODEL*, API_KEYS, AUTH_DISABLED,
+RATE_LIMIT_PER_MINUTE, DAILY_QUERY_CAP, LANGFUSE_*.
+
+With SQL_DATABASE_URL set, the MCP server queries Postgres as the SELECT-only role instead of
+the SQLite file; with DOCS_STORE=pgvector it searches the documents in Postgres.
 """
 
 from __future__ import annotations
@@ -75,10 +79,15 @@ async def open_runtime():
     """Build the Runtime from the environment. Used as the app's lifespan."""
     async with AsyncExitStack() as stack:
         db_path = ROOT / os.getenv("DB_PATH", "data/demo.db")
-        docs_env = os.getenv("DOCS_PATH", "data/demo_docs.md")
+        docs_env = os.getenv("DOCS_PATH", "data/docs")
         docs_path = ROOT / docs_env if docs_env else None
         mcp_url = os.getenv("MCP_URL")
-        tools = MCPTools.http(mcp_url) if mcp_url else MCPTools.stdio(db_path, docs_path)
+        docs_store = os.getenv("DOCS_STORE", "bm25")
+        tools = (
+            MCPTools.http(mcp_url)
+            if mcp_url
+            else MCPTools.stdio(db_path, docs_path, docs_store=docs_store)
+        )
         await stack.enter_async_context(tools)
         checkpointer, kind = await stack.enter_async_context(
             open_checkpointer(os.getenv("DATABASE_URL"))
@@ -93,6 +102,8 @@ async def open_runtime():
             info={
                 "checkpointer": kind,
                 "mcp": "http" if mcp_url else "stdio",
+                "database": "postgres" if os.getenv("SQL_DATABASE_URL") else "sqlite",
+                "docs_store": docs_store if docs_path or docs_store == "pgvector" else "none",
                 "models": models.describe(),
                 "tracing": bool(callbacks),
             },

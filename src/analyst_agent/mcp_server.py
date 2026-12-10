@@ -8,6 +8,12 @@ expose final_answer and does not run the LLM agent.
 Run with:  python -m analyst_agent.mcp_server            (stdio, for desktop clients)
            python -m analyst_agent.mcp_server --transport http --port 8765
 
+The database is a SQLite file (``--db data/demo.db``) or Postgres: set SQL_DATABASE_URL to a
+URL of the SELECT-only role (see pg_setup.py), and the server uses pg_db.PostgresDatabase.
+The URL is read from the environment, never from the command line, so the password does not
+show up in the process list. ``--docs-store pgvector`` searches the documents in Postgres
+(RAG_DATABASE_URL, EMBED_MODEL) instead of the in-memory BM25 index.
+
 Stdout carries the stdio protocol, so nothing in this module prints to it; messages go to stderr.
 """
 
@@ -15,24 +21,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from analyst_agent.db import DEFAULT_TIMEOUT_S, Database
-from analyst_agent.tools import MAX_CELL_CHARS, MODEL_ROW_LIMIT, DocsIndex, ToolBox
+from analyst_agent.db import DEFAULT_TIMEOUT_S
+from analyst_agent.pg_db import open_database
+from analyst_agent.tools import MAX_CELL_CHARS, MODEL_ROW_LIMIT, DocsIndex, ToolBox, dialect_name
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = ROOT / "data" / "demo.db"
-DEFAULT_DOCS = ROOT / "data" / "demo_docs.md"
+DEFAULT_DOCS = ROOT / "data" / "docs"
 
 SERVER_NAME = "analyst-agent"
 INSTRUCTIONS = (
-    "Read-only access to one SQLite database. Call list_tables, then describe_table for the "
-    "tables you need. Use search_docs (when available) for definitions of business terms, "
-    "then write one SELECT query and call run_sql."
+    "Read-only access to one business database. Call list_tables, then describe_table for "
+    "the tables you need. Use search_docs (when available) for definitions of business terms "
+    "and company policies, then write one SELECT query and call run_sql."
 )
 
 # Every tool only reads from a local file: safe to retry, never changes anything.
@@ -56,13 +64,21 @@ def to_result(payload: dict) -> CallToolResult:
 
 
 def build_server(
-    db_path: str | Path,
-    docs_path: str | Path | None = None,
+    db,
+    docs=None,
     sql_timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> MCPServer:
-    """Create the MCP server over one database (and, optionally, one markdown docs file)."""
-    docs = DocsIndex.from_file(docs_path) if docs_path is not None else None
-    toolbox = ToolBox(Database(db_path), docs, sql_timeout_s=sql_timeout_s)
+    """Create the MCP server over one database and, optionally, one docs store.
+
+    `db` is a SQLite path, a postgresql:// URL or an open database object. `docs` is a
+    markdown file or folder (BM25 index), a store object with ``.search()``, or None.
+    """
+    if isinstance(db, str | Path):
+        db = open_database(db)
+    if isinstance(docs, str | Path):
+        docs = DocsIndex.from_file(docs)
+    dialect = dialect_name(db)
+    toolbox = ToolBox(db, docs, sql_timeout_s=sql_timeout_s)
     server = MCPServer(SERVER_NAME, instructions=INSTRUCTIONS)
 
     @server.tool(
@@ -94,8 +110,8 @@ def build_server(
         name="run_sql",
         title="Run a read-only SQL query",
         description=(
-            "Run ONE read-only SQLite query (SELECT or WITH only; no INSERT, UPDATE, DELETE, "
-            "DROP, ATTACH, PRAGMA or several statements). Returns {ok, columns, rows, "
+            f"Run ONE read-only {dialect} query (SELECT or WITH only; no INSERT, UPDATE, "
+            "DELETE, DROP, ATTACH, PRAGMA or several statements). Returns {ok, columns, rows, "
             f"truncated}}: at most {MODEL_ROW_LIMIT} rows are shown (truncated=true means more "
             f"exist, so aggregate or add LIMIT), cells are cut at {MAX_CELL_CHARS} characters, "
             f"and the query is stopped after {sql_timeout_s:g} seconds. A rejected or failing "
@@ -108,15 +124,21 @@ def build_server(
         return to_result(toolbox.call("run_sql", {"sql": sql}))
 
     if docs is not None:
+        how = (
+            "Hybrid (vector + keyword) search"
+            if getattr(docs, "kind", "") == "pgvector"
+            else "Keyword search (BM25)"
+        )
 
         @server.tool(
             name="search_docs",
-            title="Search the table documentation",
+            title="Search the business documentation",
             description=(
-                "Keyword search (BM25) over the written documentation of the tables: column "
-                "meanings and business definitions such as what 'revenue' or 'active customer' "
-                "means. Returns {ok, results: [{score, text}, ...]} with the 3 best sections. "
-                "Use it BEFORE writing SQL whenever the question contains a business term."
+                f"{how} over the business documents: column meanings, KPI definitions "
+                "(revenue, VIP customer, ...), regions, policies and the promotions calendar. "
+                "Returns {ok, results: [{id, score, text, ...}, ...]} with the best sections; "
+                "cite a section by its id. Use it BEFORE writing SQL whenever the question "
+                "contains a business term."
             ),
             annotations=READ_ONLY,
         )
@@ -130,8 +152,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="analyst-agent-mcp", description="Read-only MCP server for the analyst agent's tools."
     )
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite file (default: demo)")
-    parser.add_argument("--docs", type=Path, default=DEFAULT_DOCS, help="markdown docs file")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB,
+                        help="SQLite file (default: demo). Ignored when SQL_DATABASE_URL is set.")
+    parser.add_argument("--docs", type=Path, default=DEFAULT_DOCS,
+                        help="markdown file or folder for the BM25 docs store")
+    parser.add_argument("--docs-store", choices=["bm25", "pgvector"], default="bm25",
+                        help="pgvector: search rag.chunks through RAG_DATABASE_URL")
     parser.add_argument("--no-docs", action="store_true", help="do not expose search_docs")
     parser.add_argument("--sql-timeout", type=float, default=DEFAULT_TIMEOUT_S, help="seconds")
     parser.add_argument("--transport", choices=["stdio", "http"], default="stdio")
@@ -140,20 +166,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def open_docs(args: argparse.Namespace):
+    """The docs store the flags ask for, or None. Raises ValueError with a readable reason."""
+    if args.no_docs:
+        return None
+    if args.docs_store == "pgvector":
+        from analyst_agent.rag import PgVectorStore, embedder_from_env
+
+        url = os.getenv("RAG_DATABASE_URL")
+        if not url:
+            raise ValueError("--docs-store pgvector needs RAG_DATABASE_URL")
+        return PgVectorStore(url, embedder_from_env())
+    if not args.docs.exists():
+        raise ValueError(f"docs not found: {args.docs} (use --no-docs to skip)")
+    return DocsIndex.from_file(args.docs)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if not args.db.is_file():
+    sql_url = os.getenv("SQL_DATABASE_URL")
+    if not sql_url and not args.db.is_file():
         print(f"analyst-agent-mcp: database not found: {args.db}", file=sys.stderr)
         return 2
-    docs_path = None if args.no_docs else args.docs
-    if docs_path is not None and not docs_path.is_file():
-        print(
-            f"analyst-agent-mcp: docs file not found: {docs_path} (use --no-docs to skip)",
-            file=sys.stderr,
-        )
+    try:
+        docs = open_docs(args)
+        db = open_database(sql_url or args.db)
+    except Exception as exc:  # bad URL, server down, empty store: say why and stop
+        print(f"analyst-agent-mcp: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
-    server = build_server(args.db, docs_path, sql_timeout_s=args.sql_timeout)
+    server = build_server(db, docs, sql_timeout_s=args.sql_timeout)
     if args.transport == "http":
         print(
             f"analyst-agent-mcp: serving on http://{args.host}:{args.port}/mcp", file=sys.stderr

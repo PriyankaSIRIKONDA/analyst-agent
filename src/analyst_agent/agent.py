@@ -28,6 +28,7 @@ class AgentAnswer(BaseModel):
     answer: str
     sql: str
     tables_used: list[str]
+    citations: list[str] = []  # ids of the document sections the answer relies on
 
 
 FINAL_ANSWER_SCHEMA = function_schema(

@@ -26,6 +26,21 @@ from mcp.client.stdio import StdioServerParameters
 
 from analyst_agent.db import DEFAULT_TIMEOUT_S
 
+# What the server subprocess may see. API keys of the parent stay out, except the key of the
+# embedding provider when the server has to embed search queries (pgvector store).
+BASE_ENV = ("PATH", "PYTHONPATH", "HOME", "LANG", "SQL_DATABASE_URL")
+RAG_ENV = ("RAG_DATABASE_URL", "EMBED_MODEL", "EMBED_DIM")
+EMBED_KEYS = {"gemini/": "GEMINI_API_KEY", "mistral/": "MISTRAL_API_KEY"}
+
+
+def server_env(with_rag: bool) -> dict[str, str]:
+    allowed = set(BASE_ENV)
+    if with_rag:
+        allowed |= set(RAG_ENV)
+        model = os.getenv("EMBED_MODEL") or "gemini/"
+        allowed |= {key for prefix, key in EMBED_KEYS.items() if model.startswith(prefix)}
+    return {k: v for k, v in os.environ.items() if k in allowed}
+
 
 class MCPToolError(RuntimeError):
     """The MCP call itself failed (transport or protocol), not the SQL. Worth retrying."""
@@ -48,13 +63,23 @@ class MCPTools:
         db_path: str | Path,
         docs_path: str | Path | None = None,
         sql_timeout_s: float = DEFAULT_TIMEOUT_S,
+        *,
+        docs_store: str = "bm25",
     ) -> MCPTools:
+        """Launch the server as a subprocess. With SQL_DATABASE_URL set in this process, the
+        server reads Postgres instead of `db_path`; `docs_store="pgvector"` searches rag.chunks.
+        """
         args = ["-m", "analyst_agent.mcp_server", "--db", str(db_path)]
-        args += ["--docs", str(docs_path)] if docs_path is not None else ["--no-docs"]
+        if docs_store == "pgvector":
+            args += ["--docs-store", "pgvector"]
+        elif docs_path is not None:
+            args += ["--docs", str(docs_path)]
+        else:
+            args += ["--no-docs"]
         args += ["--sql-timeout", str(sql_timeout_s)]
-        # Only what the server needs: it must not inherit API keys of the parent process.
-        env = {k: v for k, v in os.environ.items() if k in ("PATH", "PYTHONPATH", "HOME", "LANG")}
-        return cls(StdioServerParameters(command=sys.executable, args=args, env=env))
+        return cls(StdioServerParameters(
+            command=sys.executable, args=args, env=server_env(docs_store == "pgvector")
+        ))
 
     @classmethod
     def http(cls, url: str) -> MCPTools:
@@ -63,13 +88,15 @@ class MCPTools:
     @classmethod
     def in_process(
         cls,
-        db_path: str | Path,
-        docs_path: str | Path | None = None,
+        db,
+        docs=None,
         sql_timeout_s: float = DEFAULT_TIMEOUT_S,
     ) -> MCPTools:
+        """Build the server in this process. `db` and `docs` are what build_server takes:
+        paths, a postgresql:// URL, or open objects (tests pass a PgVectorStore)."""
         from analyst_agent.mcp_server import build_server
 
-        return cls(build_server(db_path, docs_path, sql_timeout_s=sql_timeout_s))
+        return cls(build_server(db, docs, sql_timeout_s=sql_timeout_s))
 
     # ------------------------------------------------------------------ lifecycle
     async def __aenter__(self) -> MCPTools:
