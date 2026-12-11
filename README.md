@@ -175,6 +175,33 @@ got wrong, how much better does it get on questions nobody corrected?
 The held-out comparison is the honest number: a fix-set question answered right after its own
 correction proves nothing.
 
+## Benchmark on a client's data
+
+`eval/benchmark.py` measures the agent on someone else's database and questions, and writes a
+one-page report they can read. It is the first day of an accuracy engagement.
+
+1. **check**: the client sends a spreadsheet (CSV) with a `question` column and a `sql` column
+   holding the query their analysts trust, plus optional `id` and `category`. Every query is
+   checked as read-only and run once on their database. Rows that fail, repeat a question or
+   return nothing are listed, and nothing runs on the model until the errors are fixed.
+2. **run**: the agent answers every question on their data, with their documents if they gave
+   any (`--docs`) and never the demo shop's. Each answer is scored by running both queries.
+3. **report**: `report.md` and a printable `report.html`: accuracy with a 95% range, accuracy
+   per category, what kind of mistakes were made, answer time and cost, and every wrong answer
+   with both queries. With a before and an after run (after approved corrections) it shows the
+   change on the questions that were not corrected. The report speaks of "the assistant" and
+   names no model or vendor.
+
+```powershell
+.venv\Scripts\python eval\benchmark.py check client\questions.csv --db client\shop.db --out benchmark\gold.jsonl
+.venv\Scripts\python eval\benchmark.py run benchmark\gold.jsonl --db client\shop.db --out benchmark\run_before.jsonl
+.venv\Scripts\python eval\benchmark.py report benchmark\run_before.jsonl --client "Acme" --out benchmark\report
+```
+
+On Postgres, pass `--pg` to `check` and `run` (the SELECT-only role in `SQL_DATABASE_URL`).
+`eval/benchmark_example.csv` is the demo questions in that format. The `benchmark/` folder is
+git-ignored, so a client's questions and results never land in the repository.
+
 ## Postgres and document search
 
 **Text-to-SQL on Postgres.** With `SQL_DATABASE_URL` set, the MCP server reads Postgres instead of
@@ -273,6 +300,8 @@ eval/
     score.py          execution match, strict and BIRD metrics
     analyze.py        bootstrap CIs, paired comparison, status/failure/difficulty tables
     make_corrections.py  builds a correction memory from a baseline run's failures
+    benchmark.py      client benchmark: check their questions, run, one-page report
+    benchmark_example.csv  the demo questions in the client spreadsheet format
     load_bird.py      builds a 150-question gold file and docs from the BIRD mini-dev download
     injection.jsonl   20 adversarial questions
     run_injection.py  runs them against a copy of the database and counts writes
