@@ -416,7 +416,7 @@ write executed), and writes `results/injection_<stamp>.md`.
 ## MCP server
 
 The agent's tools are also available as a read-only [MCP](https://modelcontextprotocol.io) server,
-so another AI client (Claude Code, Cursor, any MCP client) can explore the database itself:
+so any MCP client can explore the database itself:
 
 ```powershell
 .venv\Scripts\python -m analyst_agent.mcp_server                      # stdio, the default
@@ -431,14 +431,9 @@ tool is annotated `readOnlyHint` and not destructive. A rejected or failing quer
 MCP error result that still carries the message, so the client can fix its SQL. The HTTP transport
 listens on 127.0.0.1 only and has no authentication, so do not expose it on a network.
 
-To add it to Claude Code, give the full path to the virtual environment's Python (the client may
-start the server from another folder):
-
-```powershell
-claude mcp add analyst-agent -- C:/path/to/analyst-agent/.venv/Scripts/python.exe -m analyst_agent.mcp_server
-```
-
-Clients configured with JSON take the same path (forward slashes work on Windows):
+To add it to a client, give the full path to the virtual environment's Python (the client may
+start the server from another folder). Clients configured with JSON take it like this (forward
+slashes work on Windows):
 
 ```json
 {
