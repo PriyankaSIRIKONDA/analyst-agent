@@ -51,6 +51,8 @@ services:
       DOCS_STORE: pgvector
       EMBED_MODEL: ${EMBED_MODEL:-hash}
       EMBED_DIM: ${EMBED_DIM:-768}
+    volumes:
+      - knowledge:/app/state  # approved corrections survive a rebuild
     depends_on:
       setup:
         condition: service_completed_successfully
@@ -66,3 +68,4 @@ services:
 
 volumes:
   pgdata:
+  knowledge:

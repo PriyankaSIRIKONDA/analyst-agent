@@ -16,6 +16,7 @@ data/*.db
 # Eval outputs: raw runs are not committed (results.md may be)
 results/raw*
 results/run_*.jsonl
+results/knowledge/
 
 # Editors / OS
 .vscode/

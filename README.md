@@ -69,7 +69,7 @@ short summary of its result (ok or the error message, row count), for error anal
          |  FakeLLM     |
          +--------------+
 
- Entry points:  FastAPI (api.py)  POST /ask, GET /health
+ Entry points:  FastAPI (api.py)  POST /ask, /corrections, GET /health
                 MCP server (mcp_server.py)  the four read-only tools for any MCP client
  Measured by:   eval/  (gold questions -> execution accuracy + bootstrap CI)
 ```
@@ -124,6 +124,56 @@ Run it on the demo questions and compare it with the v0 loop:
 .venv\Scripts\python eval\run_eval.py --engine graph --out results\run_graph.jsonl
 .venv\Scripts\python eval\analyze.py results\run_graph.jsonl results\demo_full.jsonl
 ```
+
+## Correction memory
+
+When the agent answers a question wrong, the people who know the data can teach it the right
+answer once, and every later question like it benefits.
+
+- **Two kinds of correction.** A *query* is a question with the SQL that answers it correctly
+  (optionally a note, such as "revenue is net of refunds"). A *rule* is one sentence the SQL
+  writer must follow, such as "the fiscal year starts in April".
+- **Nothing reaches the model without approval.** A new correction is `pending`. Only a key
+  listed in `ADMIN_USERS` can approve it, and approval runs the SQL once against the database
+  (planned, no rows) so a broken example is refused. Rejecting an approved correction withdraws
+  it.
+- **Only what fits is shown.** For each question the writer sees at most four approved
+  corrections, the ones that share enough words with the question (BM25 over the correction's
+  question, note and SQL). An unrelated correction is left out.
+- **Every answer says which corrections shaped it.** `/ask` returns `corrections_used`, and
+  each correction counts how often it was used, so a bad one can be traced and withdrawn.
+- **Kept apart from the data.** Corrections live in their own SQLite file (`KNOWLEDGE_PATH`,
+  default `data/knowledge.db`; empty turns the feature off). The data database stays read-only.
+
+```powershell
+# propose (any key)
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/corrections -Headers @{'X-API-Key'='<key>'} -ContentType 'application/json' -Body '{"kind": "rule", "text": "Revenue means order totals minus refunds."}'
+# list what waits for review, then approve (an ADMIN_USERS key)
+Invoke-RestMethod -Uri 'http://localhost:8000/corrections?status=pending' -Headers @{'X-API-Key'='<key>'}
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/corrections/1/approve -Headers @{'X-API-Key'='<admin key>'}
+```
+
+### Measuring what corrections add
+
+`eval/make_corrections.py` answers one question: if an expert fixes the questions the agent
+got wrong, how much better does it get on questions nobody corrected?
+
+1. The gold questions are split at random (fixed seed, same mix of difficulty) into a fix set
+   and a held-out set.
+2. Each fix-set question the baseline got wrong becomes an approved correction with its gold
+   SQL, as an analyst would write it. Corrections are kept per database.
+3. The agent runs again with those corrections, and the two runs are compared on the held-out
+   questions only, with the paired bootstrap of `analyze.py`.
+
+```powershell
+.venv\Scripts\python eval\run_eval.py --engine graph --gold data\bird\bird150.jsonl --metric bird --out results\run_base.jsonl
+.venv\Scripts\python eval\make_corrections.py --gold data\bird\bird150.jsonl --baseline results\run_base.jsonl
+.venv\Scripts\python eval\run_eval.py --engine graph --gold data\bird\bird150.jsonl --metric bird --knowledge results\knowledge --out results\run_corrected.jsonl
+.venv\Scripts\python eval\analyze.py results\run_base.jsonl results\run_corrected.jsonl --exclude (Get-Content results\knowledge\fix_ids.txt)
+```
+
+The held-out comparison is the honest number: a fix-set question answered right after its own
+correction proves nothing.
 
 ## Postgres and document search
 
@@ -211,7 +261,8 @@ src/analyst_agent/
     checkpoint.py  Postgres (or memory) checkpointer
     security.py API keys (hashed) and per-key rate limits
     observability.py  Langfuse tracing, on when its keys are set
-    api.py      FastAPI app: /ask, /health, /ready
+    knowledge.py   correction memory: verified queries and rules, approval, matching
+    api.py      FastAPI app: /ask, /health, /ready, /corrections
     mcp_server.py  read-only MCP server over the same tools
 eval/
     make_demo_db.py   builds data/demo.db (e-commerce, fixed seed)
@@ -221,6 +272,7 @@ eval/
     run_eval.py       runs the agent on a gold file (demo or BIRD), or the oracle smoke test
     score.py          execution match, strict and BIRD metrics
     analyze.py        bootstrap CIs, paired comparison, status/failure/difficulty tables
+    make_corrections.py  builds a correction memory from a baseline run's failures
     load_bird.py      builds a 150-question gold file and docs from the BIRD mini-dev download
     injection.jsonl   20 adversarial questions
     run_injection.py  runs them against a copy of the database and counts writes
