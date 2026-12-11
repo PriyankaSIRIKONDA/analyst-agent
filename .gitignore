@@ -27,3 +27,6 @@ results/knowledge/
 data/bird/
 results/ci/
 results/injection_*.jsonl
+
+# Client benchmarks: their questions, queries and results never go in git
+benchmark/
