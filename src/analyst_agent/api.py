@@ -1,4 +1,5 @@
-"""FastAPI app: POST /ask (API key, rate limited), GET /health, GET /ready.
+"""FastAPI app: POST /ask (API key, rate limited), GET /health, GET /ready, and the correction
+memory: POST /corrections, GET /corrections, POST /corrections/{id}/approve|reject.
 
 Run with:  uvicorn analyst_agent.api:app
 
@@ -6,11 +7,15 @@ At start-up the app opens, once:
 * the MCP server over the database (a stdio subprocess, or MCP_URL if set),
 * the checkpointer (Postgres when DATABASE_URL is set, else memory),
 * Langfuse tracing when its keys are set,
+* the correction memory (KNOWLEDGE_PATH, default data/knowledge.db; empty turns it off),
 and builds the LangGraph agent with the models from models.py.
 
 Settings (environment or .env): DB_PATH, DOCS_PATH, MCP_URL, DATABASE_URL, SQL_DATABASE_URL,
 DOCS_STORE, RAG_DATABASE_URL, EMBED_MODEL, EMBED_DIM, MODEL*, API_KEYS, AUTH_DISABLED,
-RATE_LIMIT_PER_MINUTE, DAILY_QUERY_CAP, LANGFUSE_*.
+RATE_LIMIT_PER_MINUTE, DAILY_QUERY_CAP, LANGFUSE_*, KNOWLEDGE_PATH, ADMIN_USERS.
+
+Anyone with a key can propose a correction; only the key names listed in ADMIN_USERS
+(comma-separated) can approve or reject one. Only approved corrections reach the model.
 
 With SQL_DATABASE_URL set, the MCP server queries Postgres as the SELECT-only role instead of
 the SQLite file; with DOCS_STORE=pgvector it searches the documents in Postgres.
@@ -28,12 +33,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from analyst_agent.agent import AgentAnswer
 from analyst_agent.checkpoint import open_checkpointer
-from analyst_agent.graph import GraphAgent
+from analyst_agent.graph import GraphAgent, dry_run_sql
+from analyst_agent.knowledge import KnowledgeError, KnowledgeStore
 from analyst_agent.mcp_tools import MCPTools
 from analyst_agent.models import ModelConfig
 from analyst_agent.observability import setup_tracing
@@ -72,6 +78,16 @@ class Runtime:
     limiter: RateLimiter
     callbacks: list = field(default_factory=list)
     info: dict = field(default_factory=dict)  # shown by /ready, no secrets
+    knowledge: KnowledgeStore | None = None
+    admins: set[str] = field(default_factory=set)  # key names that may approve corrections
+
+    def is_admin(self, user: str) -> bool:
+        # With AUTH_DISABLED (local development) the single local user is the admin.
+        return user in self.admins or (self.keys.disabled and user == "local")
+
+
+def parse_admins(value: str | None) -> set[str]:
+    return {name.strip() for name in (value or "").split(",") if name.strip()}
 
 
 @asynccontextmanager
@@ -94,8 +110,16 @@ async def open_runtime():
         )
         models = ModelConfig.from_env()
         callbacks = setup_tracing()
+        knowledge_env = os.getenv("KNOWLEDGE_PATH", "data/knowledge.db")
+        knowledge = KnowledgeStore(ROOT / knowledge_env) if knowledge_env else None
+        if knowledge is not None:
+            stack.callback(knowledge.close)
         yield Runtime(
-            agent=GraphAgent(models.clients(), tools, checkpointer=checkpointer),
+            agent=GraphAgent(
+                models.clients(), tools, checkpointer=checkpointer, knowledge=knowledge
+            ),
+            knowledge=knowledge,
+            admins=parse_admins(os.getenv("ADMIN_USERS")),
             keys=KeyStore.from_env(),
             limiter=RateLimiter.from_env(),
             callbacks=callbacks,
@@ -106,6 +130,7 @@ async def open_runtime():
                 "docs_store": docs_store if docs_path or docs_store == "pgvector" else "none",
                 "models": models.describe(),
                 "tracing": bool(callbacks),
+                "corrections": knowledge is not None,
             },
         )
 
@@ -128,6 +153,15 @@ class AskResponse(BaseModel):
     repairs_used: int
     latency_ms: float
     cost_usd: float | None
+    # ids of the approved corrections the SQL writer was shown for this question
+    corrections_used: list[int] = Field(default_factory=list)
+
+
+class CorrectionRequest(BaseModel):
+    kind: str = Field(pattern=r"^(query|rule)$")
+    question: str = Field(default="", max_length=4000)
+    sql: str = Field(default="", max_length=4000)
+    text: str = Field(default="", max_length=4000)
 
 
 # ------------------------------------------------------------------ app
@@ -234,7 +268,77 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             repairs_used=result.repairs_used,
             latency_ms=result.latency_ms,
             cost_usd=result.cost_usd,
+            corrections_used=result.knowledge_used,
         )
+
+    def knowledge_of(request: Request) -> KnowledgeStore:
+        store = runtime_of(request).knowledge
+        if store is None:
+            raise HTTPException(404, "The correction memory is turned off on this server.")
+        return store
+
+    def require_admin(request: Request, user: str) -> None:
+        if not runtime_of(request).is_admin(user):
+            raise HTTPException(403, "Only an admin can approve or reject corrections.")
+
+    @app.post("/corrections", status_code=201)
+    def propose_correction(
+        body: CorrectionRequest, request: Request, user: str = Depends(authenticate)
+    ) -> dict:
+        """Propose a verified query or a rule. It stays pending until an admin approves it."""
+        store = knowledge_of(request)
+        try:
+            item = store.propose(
+                body.kind, author=user, question=body.question, sql=body.sql, text=body.text
+            )
+        except KnowledgeError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return item.to_dict()
+
+    @app.get("/corrections")
+    def list_corrections(
+        request: Request,
+        status: str | None = Query(default=None, pattern=r"^(pending|approved|rejected)$"),
+        user: str = Depends(authenticate),
+    ) -> list[dict]:
+        return [item.to_dict() for item in knowledge_of(request).list(status)]
+
+    @app.post("/corrections/{item_id}/approve")
+    async def approve_correction(
+        item_id: int, request: Request, user: str = Depends(authenticate)
+    ) -> dict:
+        """Admin only. A query's SQL must still run against the database (planned, no rows)."""
+        store = knowledge_of(request)
+        require_admin(request, user)
+        item = store.get(item_id)
+        if item is None:
+            raise HTTPException(404, f"No correction {item_id}.")
+        if item.kind == "query" and item.status == "pending":
+            output = await runtime_of(request).agent.tools.call(
+                "run_sql", {"sql": dry_run_sql(item.sql)}
+            )
+            if not output.get("ok"):
+                raise HTTPException(
+                    422, f"The SQL does not run: {output.get('error', 'unknown error')}"
+                )
+        try:
+            return store.approve(item_id, reviewer=user).to_dict()
+        except KnowledgeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/corrections/{item_id}/reject")
+    def reject_correction(
+        item_id: int, request: Request, user: str = Depends(authenticate)
+    ) -> dict:
+        """Admin only. Rejecting an approved correction withdraws it from the model."""
+        store = knowledge_of(request)
+        require_admin(request, user)
+        if store.get(item_id) is None:
+            raise HTTPException(404, f"No correction {item_id}.")
+        try:
+            return store.reject(item_id, reviewer=user).to_dict()
+        except KnowledgeError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     return app
 

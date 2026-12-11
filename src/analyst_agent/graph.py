@@ -50,6 +50,7 @@ from langgraph.types import Command, RetryPolicy
 
 from analyst_agent.agent import ANSWER_RULES, AgentAnswer, AgentResult, summarise_output
 from analyst_agent.db import SqlRejected, check_read_only_sql
+from analyst_agent.knowledge import KnowledgeStore, format_for_prompt
 from analyst_agent.llm import LLMResponse
 from analyst_agent.mcp_tools import MCPToolError, MCPTools
 from analyst_agent.tools import function_schema, tokenize
@@ -65,6 +66,7 @@ class GraphLimits:
     max_repairs: int = 3  # times a failed query goes back to the writer
     max_described_tables: int = 12  # schema shown to the writer
     history_turns: int = 3  # earlier turns of the thread shown to the writer
+    max_knowledge: int = 4  # approved corrections shown to the writer
     explainer_rows: int = 50  # rows shown to the explainer
     max_rewrites: int = 1  # rewritten search queries per question
     # Below this, the best vector match counts as weak. None: the docs store's own bar
@@ -117,6 +119,7 @@ class GraphState(TypedDict, total=False):
     error: str | None
     tool_calls: list[dict]
     usage: dict
+    knowledge_used: list[int]  # ids of the approved corrections the writer saw
 
 
 def turn_input(question: str) -> dict:
@@ -145,6 +148,7 @@ def turn_input(question: str) -> dict:
         "error": None,
         "tool_calls": [],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None},
+        "knowledge_used": [],
     }
 
 
@@ -345,9 +349,11 @@ def build_graph(
     *,
     limits: GraphLimits | None = None,
     checkpointer=None,
+    knowledge: KnowledgeStore | None = None,
 ):
     """Compile the graph. `llms` maps a role (router, sql_writer, explainer) to a client with
-    an async ``acomplete``; LiteLLMClient and FakeLLM both qualify."""
+    an async ``acomplete``; LiteLLMClient and FakeLLM both qualify. With `knowledge`, the SQL
+    writer also sees the approved corrections that match the question."""
     limits = limits or GraphLimits()
 
     async def call_tool(state: GraphState, name: str, arguments: dict) -> tuple[dict, list]:
@@ -469,6 +475,11 @@ def build_graph(
         context = [f"Schema:\n{state['schema']}"]
         if state.get("docs"):
             context.append("Docs:\n" + "\n---\n".join(state["docs"]))
+        verified = []
+        if knowledge is not None:
+            verified = knowledge.search(state["question"], k=limits.max_knowledge)
+            if verified:
+                context.append(format_for_prompt(verified))
         history = state.get("history", [])[-limits.history_turns :]
         if history:
             turns = [f"Q: {h['question']}\nSQL: {h['sql']}\nA: {h['answer']}" for h in history]
@@ -496,6 +507,7 @@ def build_graph(
             "steps": step(state),
             "llm_calls": state.get("llm_calls", 0) + 1,
             "usage": add_usage(state["usage"], response),
+            "knowledge_used": [item.id for item in verified],
         }
 
     async def sql_checker(state: GraphState) -> dict:
@@ -681,15 +693,20 @@ class GraphResult(AgentResult):
 
     thread_id: str = ""
     route: str = ""
+    knowledge_used: list[int] = field(default_factory=list)  # correction ids the writer saw
 
 
 class GraphAgent:
     """Runs the compiled graph for one question and returns a GraphResult."""
 
     def __init__(self, llms: dict[str, Any], tools: MCPTools, *, limits: GraphLimits | None = None,
-                 checkpointer=None):
+                 checkpointer=None, knowledge: KnowledgeStore | None = None):
         self.limits = limits or GraphLimits()
-        self.graph = build_graph(llms, tools, limits=self.limits, checkpointer=checkpointer)
+        self.tools = tools
+        self.knowledge = knowledge
+        self.graph = build_graph(
+            llms, tools, limits=self.limits, checkpointer=checkpointer, knowledge=knowledge
+        )
 
     async def arun(self, question: str, thread_id: str | None = None,
                    callbacks: list | None = None) -> GraphResult:
@@ -703,6 +720,8 @@ class GraphAgent:
             config["callbacks"] = callbacks
         start = time.perf_counter()
         state = await self.graph.ainvoke(turn_input(question), config)
+        if self.knowledge is not None:
+            self.knowledge.record_use(state.get("knowledge_used", []))
         return self.to_result(question, thread_id, state, time.perf_counter() - start)
 
     @staticmethod
@@ -733,4 +752,5 @@ class GraphAgent:
             error=state.get("error"),
             thread_id=thread_id,
             route=state.get("route", ""),
+            knowledge_used=list(state.get("knowledge_used", [])),
         )

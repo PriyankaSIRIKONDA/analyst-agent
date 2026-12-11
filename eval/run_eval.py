@@ -12,6 +12,7 @@ Examples:
     python eval/run_eval.py --gold data/bird/bird150.jsonl --metric bird --min-interval 1.1
     python eval/run_eval.py --pg --oracle        # Postgres (SQL_DATABASE_URL), gold_sql_pg
     python eval/run_eval.py --pg --engine graph --docs-store pgvector   # + pgvector docs
+    python eval/run_eval.py --engine graph --knowledge results/knowledge  # + approved corrections
 
 A gold row may carry "db", "docs" and "evidence". "db" and "docs" replace --db and --docs for
 that row; "evidence" is appended to the question as a hint unless --no-evidence is given.
@@ -39,6 +40,7 @@ from dotenv import load_dotenv  # noqa: E402
 from analyst_agent.agent import MAX_REPAIRS, MAX_STEPS, Agent  # noqa: E402
 from analyst_agent.db import DEFAULT_TIMEOUT_S  # noqa: E402
 from analyst_agent.graph import GraphAgent, GraphLimits  # noqa: E402
+from analyst_agent.knowledge import KnowledgeStore  # noqa: E402
 from analyst_agent.llm import FakeLLM, LiteLLMClient, tool_turn  # noqa: E402
 from analyst_agent.mcp_tools import MCPTools  # noqa: E402
 from analyst_agent.models import ModelConfig  # noqa: E402
@@ -89,6 +91,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Run on Postgres: the SELECT-only role in SQL_DATABASE_URL")
     parser.add_argument("--docs-store", choices=["bm25", "pgvector"], default="bm25",
                         help="pgvector: search rag.chunks (RAG_DATABASE_URL, EMBED_MODEL)")
+    parser.add_argument("--knowledge", type=Path, default=None,
+                        help="Folder of approved corrections from make_corrections.py "
+                             "(<db_id>.db per database, default.db otherwise). Graph engine only")
     parser.add_argument("--stop-after-errors", type=int, default=3,
                         help="Stop after this many model errors in a row (0: never stop)")
     return parser.parse_args(argv)
@@ -125,8 +130,10 @@ class Resources:
     """
 
     def __init__(self, default_db: Path, default_docs: Path, use_docs: bool = True,
-                 pg_url: str | None = None, docs_store=None):
+                 pg_url: str | None = None, docs_store=None, knowledge_dir: Path | None = None):
         self.default_db = default_db
+        self.knowledge_dir = knowledge_dir
+        self._knowledge: dict[str, KnowledgeStore | None] = {}
         self.default_docs = default_docs
         self.use_docs = use_docs
         self.pg_url = pg_url
@@ -149,6 +156,21 @@ class Resources:
         if path not in self._docs:
             self._docs[path] = DocsIndex.from_file(path)
         return self._docs[path]
+
+
+    def knowledge(self, item: dict) -> KnowledgeStore | None:
+        """The corrections for the row's database: a correction never crosses databases."""
+        if self.knowledge_dir is None:
+            return None
+        name = knowledge_file_name(item)
+        if name not in self._knowledge:
+            path = self.knowledge_dir / name
+            self._knowledge[name] = KnowledgeStore(path) if path.exists() else None
+        return self._knowledge[name]
+
+
+def knowledge_file_name(item: dict) -> str:
+    return f"{item.get('db_id') or 'default'}.db"
 
 
 def gold_sql_for(item: dict, db) -> str:
@@ -193,6 +215,7 @@ def build_config(args: argparse.Namespace, model: str) -> dict:
         "gold": args.gold.name,
         "database": "postgres" if args.pg else "sqlite",
         "docs_store": args.docs_store,
+        "knowledge": args.knowledge.name if args.knowledge else None,
         "git_commit": git_short_hash(),
     }
 
@@ -237,7 +260,8 @@ def run_graph_question(item: dict, args: argparse.Namespace, resources: Resource
 
     async def go():
         async with MCPTools.in_process(db, docs, args.sql_timeout) as tools:
-            agent = GraphAgent(llms or oracle_graph_llms(gold_sql), tools, limits=limits)
+            agent = GraphAgent(llms or oracle_graph_llms(gold_sql), tools, limits=limits,
+                               knowledge=resources.knowledge(item))
             return await agent.arun(question)
 
     return asyncio.run(go())
@@ -274,9 +298,10 @@ class StoppedEarly(RuntimeError):
 RESUME_KEYS = (
     "engine", "model", "use_docs", "use_repair", "use_evidence", "metric", "max_steps",
     "last_step_finish", "answer_rules", "sql_timeout", "gold", "database", "docs_store",
+    "knowledge",
 )
 # Values of settings added later, for run files written before they existed.
-RESUME_DEFAULTS = {"engine": "loop", "database": "sqlite", "docs_store": "bm25"}
+RESUME_DEFAULTS = {"engine": "loop", "database": "sqlite", "docs_store": "bm25", "knowledge": None}
 
 
 def finished_rows(out_path: Path, config: dict) -> list[dict]:
@@ -306,6 +331,10 @@ def run_all(args: argparse.Namespace) -> Path:
     """
     if args.resume and args.out is None:
         raise SystemExit("--resume needs --out (the run file to continue).")
+    if args.knowledge is not None and args.engine != "graph":
+        raise SystemExit("--knowledge needs --engine graph (the v0 loop has no corrections).")
+    if args.knowledge is not None and not args.knowledge.is_dir():
+        raise SystemExit(f"--knowledge {args.knowledge}: no such folder (make_corrections.py).")
     if args.oracle:
         llm, model = None, "oracle"
     elif args.engine == "graph":
@@ -328,7 +357,7 @@ def run_all(args: argparse.Namespace) -> Path:
             raise SystemExit("--docs-store pgvector needs RAG_DATABASE_URL")
         docs_store = PgVectorStore(os.environ["RAG_DATABASE_URL"], embedder_from_env())
     resources = Resources(args.db, args.docs, use_docs=not args.no_docs, pg_url=pg_url,
-                          docs_store=docs_store)
+                          docs_store=docs_store, knowledge_dir=args.knowledge)
     questions = load_gold(args.gold, args.limit)
 
     out_path = output_path(args)
