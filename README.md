@@ -289,6 +289,7 @@ src/analyst_agent/
     security.py API keys (hashed) and per-key rate limits
     observability.py  Langfuse tracing, on when its keys are set
     knowledge.py   correction memory: verified queries and rules, approval, matching
+    accuracy.py    value search, candidate vote, result check, worked examples (graph add-ons)
     api.py      FastAPI app: /ask, /health, /ready, /corrections
     mcp_server.py  read-only MCP server over the same tools
 eval/
@@ -303,6 +304,7 @@ eval/
     benchmark.py      client benchmark: check their questions, run, one-page report
     benchmark_example.csv  the demo questions in the client spreadsheet format
     load_bird.py      builds a 150-question gold file and docs from the BIRD mini-dev download
+    make_examples.py  builds worked examples from the BIRD train set (no test databases or questions)
     injection.jsonl   20 adversarial questions
     run_injection.py  runs them against a copy of the database and counts writes
     check_regression.py  compares a run with eval/baseline.json (or a minimum accuracy)
@@ -401,6 +403,53 @@ compared as sets of raw tuples, with no rounding and ignoring row order and dupl
 
 Attribution: BIRD mini-dev (https://bird-bench.github.io/), licensed CC BY-SA 4.0. The data is not
 redistributed in this repository (`data/bird/` is git-ignored).
+
+### Accuracy mode (graph engine)
+
+The 54.1% runs used the v0 loop. The graph engine has four add-ons for accuracy, all off by
+default, switched on with `--accuracy` (or one by one). The evidence hint is already part of every
+run unless `--no-evidence` is given.
+
+- **Value search** (`--value-search`): before the SQL is written, each text column of the tables
+  shown to the writer is searched for words of the question and the hint (quoted strings and
+  capitalised names first). The writer then sees lines such as `sets.block: 'Ice Age'`, so it picks
+  the column that really holds the value and spells it as stored. It makes no model call and stops
+  starting new queries after 20 seconds.
+- **Candidates and a vote** (`--candidates N`): the writer drafts N queries, each with a different
+  approach in its prompt (plain, explicit joins, the hint translated literally, the grain of the
+  count, a CTE). All of them run, and the result most of them share wins (rows compared as sets,
+  floats rounded to 4 places). A repair writes one query, not N.
+- **Result check** (`--result-check`): a model looks at the rows (empty, duplicated, extra or missing
+  columns, impossible values) and can send the query back to the writer once with the problem. If
+  the fixed query fails, the checked result is kept. When every candidate agreed, the check is
+  skipped.
+- **Worked examples** (`--examples <file>`): the writer sees the 3 most similar solved questions
+  (BM25 on the question and hint). For BIRD, build the file from the BIRD train set, whose databases
+  are not in mini-dev; `eval/make_examples.py` also drops any record that shares a database or a
+  question with the gold file, and `run_eval.py` refuses an examples file that holds a test question.
+
+`--accuracy` means `--candidates 5 --value-search --result-check` with a step budget of 20. Each
+setting is recorded in the run file, and `--resume` refuses a file with other settings. To measure
+what the add-ons give, run the graph engine with and without them on the same questions and compare
+the two files (a graph run without them is the fair baseline, since 54.1% came from the v0 loop):
+
+```powershell
+.venv\Scripts\python eval\run_eval.py --engine graph --gold data\bird\bird150.jsonl --metric bird --sql-timeout 30 --min-interval 4 --out results\bird_graph.jsonl
+.venv\Scripts\python eval\run_eval.py --engine graph --accuracy --gold data\bird\bird150.jsonl --metric bird --sql-timeout 30 --min-interval 4 --out results\bird_accuracy.jsonl
+.venv\Scripts\python eval\analyze.py results\bird_graph.jsonl results\bird_accuracy.jsonl --exclude bird_701
+```
+
+With examples (download `train.zip` from the BIRD site and extract it first):
+
+```powershell
+.venv\Scripts\python eval\make_examples.py --train F:\Downloads\bird_train
+.venv\Scripts\python eval\run_eval.py --engine graph --accuracy --examples data\bird\train_examples.jsonl --gold data\bird\bird150.jsonl --metric bird --sql-timeout 30 --min-interval 4 --out results\bird_accuracy_ex.jsonl
+```
+
+Accuracy mode makes about 9 model calls per question instead of 3 (router, 5 drafts, sometimes a
+check and a second write, explainer), so it costs several times more per question and takes longer
+under `--min-interval`. Each row records the vote (`candidates`, `ran`, `votes`) and the number of
+checks.
 
 ## Prompt-injection test
 

@@ -19,6 +19,14 @@ explainer, plus a documents-only path for policy questions.
        | ok
     [explainer] --> END                 LLM turns the rows into a short answer
 
+Accuracy mode (``GraphLimits.accuracy()``, or ``run_eval.py --accuracy``) adds three nodes and
+one input, all off by default (see ``accuracy.py``):
+
+    [schema] -> [values]           find stored values that match words of the question (no LLM)
+    [sql_writer] -> [vote]         several candidate queries run, the most common result wins
+    [executor|vote] -> [result_check] -> explainer, or back to the writer once with the problem
+    worked examples                similar solved questions shown to the writer
+
 Retrieval is agentic in a small, bounded way: when the best document is a weak match (no hit,
 or a cosine similarity under ``min_doc_similarity``), a model rewrites the search query once
 and the graph searches again. Answers cite the documents they used by id (``file.md#3``), and
@@ -37,6 +45,7 @@ The graph never touches the database directly: all data access goes through ``MC
 
 from __future__ import annotations
 
+import asyncio
 import json
 import operator
 import time
@@ -48,6 +57,21 @@ from langgraph.errors import NodeError, NodeTimeoutError
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy
 
+from analyst_agent.accuracy import (
+    CANDIDATE_STRATEGIES,
+    CHECK_PROMPT,
+    CHECK_SCHEMA,
+    ExampleStore,
+    check_feedback,
+    check_payload,
+    format_examples,
+    format_values,
+    matching_values,
+    search_terms,
+    text_columns,
+    value_query,
+    vote,
+)
 from analyst_agent.agent import ANSWER_RULES, AgentAnswer, AgentResult, summarise_output
 from analyst_agent.db import SqlRejected, check_read_only_sql
 from analyst_agent.knowledge import KnowledgeStore, format_for_prompt
@@ -74,6 +98,17 @@ class GraphLimits:
     min_doc_similarity: float | None = None
     max_docs: int = 6  # document chunks kept for the writer and the answer
     retry_attempts: int = 3  # attempts per node, including the first
+    # Accuracy add-ons (accuracy.py). All off by default: one candidate, no value search,
+    # no result check; examples are used only when an ExampleStore is given.
+    candidates: int = 1  # queries drafted on the first write; more than 1 adds the vote
+    value_search: bool = False  # look up stored values that match the question's words
+    max_value_columns: int = 40  # text columns searched per question
+    max_value_terms: int = 8  # words and phrases of the question searched for
+    value_search_seconds: float = 20.0  # no new value query starts after this
+    result_check: bool = False  # a model reviews the rows before the answer is written
+    max_result_checks: int = 1  # times the check may send a query back
+    skip_check_when_unanimous: bool = True  # every candidate agreed: no check needed
+    max_examples: int = 3  # worked examples shown to the writer (with an ExampleStore)
     timeouts: dict[str, float] = field(
         default_factory=lambda: {
             "router": 20.0,
@@ -85,8 +120,18 @@ class GraphLimits:
             "sql_checker": 15.0,
             "executor": 20.0,
             "explainer": 30.0,
+            "values": 60.0,
+            "vote": 120.0,
+            "result_check": 30.0,
         }
     )
+
+    @classmethod
+    def accuracy(cls, **overrides) -> GraphLimits:
+        """The accuracy settings: 5 candidates with a vote, value search, a result check, and
+        a larger step budget for the extra nodes."""
+        settings = {"candidates": 5, "value_search": True, "result_check": True, "max_steps": 20}
+        return cls(**(settings | overrides))
 
 
 # ----------------------------------------------------------------------------- state
@@ -120,6 +165,13 @@ class GraphState(TypedDict, total=False):
     tool_calls: list[dict]
     usage: dict
     knowledge_used: list[int]  # ids of the approved corrections the writer saw
+    # accuracy mode
+    table_info: list[dict]  # describe_table outputs of the tables shown to the writer
+    values: str  # the matching stored values, formatted for the writer
+    candidates: list[dict]  # [{"sql", "tables_used"}] drafted on the first write
+    vote_info: dict  # {"candidates", "ran", "votes"}
+    checks_used: int
+    fallback: dict | None  # the result a check sent back, kept in case the fix fails
 
 
 def turn_input(question: str) -> dict:
@@ -149,6 +201,12 @@ def turn_input(question: str) -> dict:
         "tool_calls": [],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None},
         "knowledge_used": [],
+        "table_info": [],
+        "values": "",
+        "candidates": [],
+        "vote_info": {},
+        "checks_used": 0,
+        "fallback": None,
     }
 
 
@@ -327,6 +385,26 @@ def dry_run_sql(sql: str) -> str:
     return f"SELECT * FROM ({sql}) AS checked LIMIT 0"
 
 
+def tables_in_sql(sql: str, known: list[str], claimed: list[str]) -> list[str]:
+    """The tables a query uses: the model's own list when it names real tables, otherwise the
+    known table names that appear in the SQL."""
+    known_set = set(known)
+    used = [t for t in claimed if t in known_set]
+    if not used:
+        words = set(tokenize(sql))
+        used = [t for t in sorted(known_set) if set(tokenize(t)) <= words]
+    return used
+
+
+def parse_written(response: LLMResponse) -> dict:
+    args = first_call(response, "write_sql") or {}
+    tables_used = args.get("tables_used")
+    return {
+        "sql": str(args.get("sql") or "").strip(),
+        "tables_used": [str(t) for t in tables_used] if isinstance(tables_used, list) else [],
+    }
+
+
 def is_retryable(exc: BaseException) -> bool:
     """Retry timeouts, MCP transport errors and the transient errors of the model providers."""
     if isinstance(exc, NodeTimeoutError | MCPToolError | ConnectionError):
@@ -350,11 +428,15 @@ def build_graph(
     limits: GraphLimits | None = None,
     checkpointer=None,
     knowledge: KnowledgeStore | None = None,
+    examples: ExampleStore | None = None,
 ):
     """Compile the graph. `llms` maps a role (router, sql_writer, explainer) to a client with
     an async ``acomplete``; LiteLLMClient and FakeLLM both qualify. With `knowledge`, the SQL
-    writer also sees the approved corrections that match the question."""
+    writer also sees the approved corrections that match the question; with `examples`, a few
+    similar solved questions. A ``checker`` role, if given, reviews results (else the writer's
+    client does)."""
     limits = limits or GraphLimits()
+    many = limits.candidates > 1
 
     async def call_tool(state: GraphState, name: str, arguments: dict) -> tuple[dict, list]:
         output = await tools.call(name, arguments)
@@ -388,18 +470,58 @@ def build_graph(
         if not listed.get("ok"):
             raise MCPToolError(listed.get("error", "list_tables failed"))
         tables = listed["tables"]
-        parts = []
+        parts, infos = [], []
         partial = {**state, "tool_calls": calls}
         for table in rank_tables(state["question"], tables, limits.max_described_tables):
             info, calls = await call_tool(partial, "describe_table", {"table": table})
             partial["tool_calls"] = calls
             if info.get("ok"):
                 parts.append(format_table(info))
+                infos.append(info)
         return {
             "tables": tables,
+            "table_info": infos,
             "dialect": listed.get("dialect") or "sqlite",
             "schema": "\n".join(parts),
             "tool_calls": partial["tool_calls"],
+            "steps": step(state),
+        }
+
+    async def values(state: GraphState) -> dict:
+        """Look up stored values that contain words of the question, one query per text column.
+        Never fails the run: a query that errors is skipped, and no new query starts once the
+        time budget is spent. The whole search is recorded as one tool call."""
+        terms = search_terms(state["question"], limits.max_value_terms)
+        dialect = state.get("dialect") or "sqlite"
+        found: dict[str, list[str]] = {}
+        searched = 0
+        deadline = time.monotonic() + limits.value_search_seconds
+        columns = [
+            (info["table"], col)
+            for info in state.get("table_info", [])
+            for col in text_columns(info)
+        ][: limits.max_value_columns]
+        for table, column in columns if terms else []:
+            if time.monotonic() > deadline:
+                break
+            sql = value_query(table, column, terms, dialect)
+            try:
+                output = await tools.call("run_sql", {"sql": sql})
+            except MCPToolError:
+                continue
+            searched += 1
+            if output.get("ok"):
+                kept = matching_values(output.get("rows", []), terms)
+                if kept:
+                    found[f"{table}.{column}"] = kept
+        record = {
+            "name": "value_search",
+            "arguments": {"terms": terms, "columns": len(columns)},
+            "result": {"searched": searched, "matches": sum(len(v) for v in found.values())},
+        }
+        return {
+            "values": format_values(found),
+            "tool_calls": state.get("tool_calls", []) + [record],
             "steps": step(state),
         }
 
@@ -473,6 +595,8 @@ def build_graph(
 
     async def sql_writer(state: GraphState) -> dict:
         context = [f"Schema:\n{state['schema']}"]
+        if state.get("values"):
+            context.append(state["values"])
         if state.get("docs"):
             context.append("Docs:\n" + "\n---\n".join(state["docs"]))
         verified = []
@@ -480,6 +604,10 @@ def build_graph(
             verified = knowledge.search(state["question"], k=limits.max_knowledge)
             if verified:
                 context.append(format_for_prompt(verified))
+        if examples is not None and limits.max_examples > 0:
+            shown = format_examples(examples.search(state["question"], k=limits.max_examples))
+            if shown:
+                context.append(shown)
         history = state.get("history", [])[-limits.history_turns :]
         if history:
             turns = [f"Q: {h['question']}\nSQL: {h['sql']}\nA: {h['answer']}" for h in history]
@@ -491,22 +619,39 @@ def build_graph(
                 "Fix it."
             )
         dialect = "PostgreSQL" if state.get("dialect") == "postgres" else "SQLite"
-        messages = [
-            {"role": "system", "content": WRITER_PROMPT.format(dialect=dialect)},
-            {"role": "user", "content": "\n\n".join(context)},
+        system = WRITER_PROMPT.format(dialect=dialect)
+        user = {"role": "user", "content": "\n\n".join(context)}
+        # Several candidates only on the first write; a repair fixes the one query that failed.
+        count = limits.candidates if not state.get("sql_error") else 1
+        prompts = [
+            system + ("\n" + CANDIDATE_STRATEGIES[i % len(CANDIDATE_STRATEGIES)] if i else "")
+            for i in range(count)
         ]
-        response = await llms["sql_writer"].acomplete(
-            messages, [WRITE_SQL_SCHEMA], force(WRITE_SQL_SCHEMA)
-        )
-        args = first_call(response, "write_sql") or {}
-        tables_used = args.get("tables_used")
+        calls = [
+            llms["sql_writer"].acomplete(
+                [{"role": "system", "content": p}, user], [WRITE_SQL_SCHEMA],
+                force(WRITE_SQL_SCHEMA),
+            )
+            for p in prompts
+        ]
+        responses = await asyncio.gather(*calls, return_exceptions=True)
+        good = [r for r in responses if isinstance(r, LLMResponse)]
+        if not good:  # every call failed: let the node's retry policy handle the first error
+            raise responses[0]
+        usage = state["usage"]
+        for response in good:
+            usage = add_usage(usage, response)
+        written = [parse_written(r) for r in good]
+        drafted = [w for w in written if w["sql"]] if count > 1 else []
+        first = drafted[0] if drafted else written[0]
         return {
-            "sql": str(args.get("sql") or "").strip(),
-            "tables_used": [str(t) for t in tables_used] if isinstance(tables_used, list) else [],
+            "sql": first["sql"],
+            "tables_used": first["tables_used"],
+            "candidates": drafted,
             "sql_error": None,
             "steps": step(state),
-            "llm_calls": state.get("llm_calls", 0) + 1,
-            "usage": add_usage(state["usage"], response),
+            "llm_calls": state.get("llm_calls", 0) + len(good),
+            "usage": usage,
             "knowledge_used": [item.id for item in verified],
         }
 
@@ -523,11 +668,7 @@ def build_graph(
         update["tool_calls"] = calls
         if not output.get("ok"):
             return update | {"sql_error": output.get("error", "The query failed.")}
-        known = set(state.get("tables", []))
-        used = [t for t in state.get("tables_used", []) if t in known]
-        if not used:  # the model's list is wrong or empty: take the table names in the SQL
-            words = set(tokenize(sql))
-            used = [t for t in sorted(known) if set(tokenize(t)) <= words]
+        used = tables_in_sql(sql, state.get("tables", []), state.get("tables_used", []))
         return update | {"tables_used": used}
 
     async def executor(state: GraphState) -> dict:
@@ -536,6 +677,64 @@ def build_graph(
         if not output.get("ok"):
             return update | {"sql_error": output.get("error", "The query failed.")}
         return update | {"result": output}
+
+    async def vote_node(state: GraphState) -> dict:
+        """Run every candidate (read-only check first) and keep the result most of them share.
+        When none runs, the first candidate's error goes to the repair path."""
+        candidates = state.get("candidates", [])
+        calls = state.get("tool_calls", [])
+        outputs: list[dict | None] = []
+        first_error = None
+        for cand in candidates:
+            try:
+                check_read_only_sql(cand["sql"])
+            except SqlRejected as exc:
+                outputs.append(None)
+                first_error = first_error or str(exc)
+                continue
+            output, calls = await call_tool({**state, "tool_calls": calls}, "run_sql",
+                                            {"sql": cand["sql"]})
+            outputs.append(output)
+            if not output.get("ok"):
+                first_error = first_error or output.get("error", "The query failed.")
+        winner, votes = vote(outputs)
+        ran = sum(1 for o in outputs if o and o.get("ok"))
+        update = {
+            "tool_calls": calls,
+            "steps": step(state),
+            "vote_info": {"candidates": len(candidates), "ran": ran, "votes": votes},
+        }
+        if winner is None:
+            return update | {"sql_error": first_error or "No candidate query ran."}
+        chosen = candidates[winner]
+        used = tables_in_sql(chosen["sql"], state.get("tables", []), chosen["tables_used"])
+        return update | {"sql": chosen["sql"], "tables_used": used, "result": outputs[winner],
+                         "sql_error": None}
+
+    async def result_check(state: GraphState) -> dict:
+        """A model looks at the rows; a clear problem sends the query back to the writer once.
+        The result is kept as a fallback in case the fixed query fails."""
+        result = state.get("result") or {}
+        messages = [
+            {"role": "system", "content": CHECK_PROMPT},
+            {"role": "user", "content": check_payload(state["question"], state["sql"], result)},
+        ]
+        llm = llms.get("checker") or llms["sql_writer"]
+        response = await llm.acomplete(messages, [CHECK_SCHEMA], force(CHECK_SCHEMA))
+        args = first_call(response, "check_result") or {}
+        problem = str(args.get("problem") or "").strip()
+        update = {
+            "checks_used": state.get("checks_used", 0) + 1,
+            "steps": step(state),
+            "llm_calls": state.get("llm_calls", 0) + 1,
+            "usage": add_usage(state["usage"], response),
+        }
+        if args.get("verdict") == "wrong" and problem:
+            fallback = {"sql": state["sql"], "tables_used": state.get("tables_used", []),
+                        "result": result}
+            return update | {"sql_error": check_feedback(problem, result), "result": None,
+                             "fallback": fallback}
+        return update
 
     async def explainer(state: GraphState) -> dict:
         result = state["result"] or {}
@@ -571,6 +770,9 @@ def build_graph(
         }
 
     async def repair_budget_used(state: GraphState) -> dict:
+        fallback = state.get("fallback")
+        if fallback:  # a checked result was sent back and the fix failed: keep the original
+            return {**fallback, "sql_error": None, "fallback": None, "steps": step(state)}
         return {"status": "sql_error", "error": state.get("sql_error"), "steps": step(state)}
 
     async def step_limit(state: GraphState) -> dict:
@@ -601,7 +803,44 @@ def build_graph(
     def after_schema(state: GraphState) -> str:
         if over_budget(state):
             return "step_limit"
+        if limits.value_search:
+            return "values"
         return "retrieve" if tools.has_docs else "sql_writer"
+
+    def after_values(state: GraphState) -> str:
+        if over_budget(state):
+            return "step_limit"
+        return "retrieve" if tools.has_docs else "sql_writer"
+
+    def after_writer(state: GraphState) -> str:
+        if over_budget(state):
+            return "step_limit"
+        return "vote" if len(state.get("candidates", [])) > 1 else "sql_checker"
+
+    def needs_check(state: GraphState) -> bool:
+        if not limits.result_check or state.get("checks_used", 0) >= limits.max_result_checks:
+            return False
+        info = state.get("vote_info") or {}
+        unanimous = info.get("candidates", 0) > 1 and info.get("votes") == info.get("candidates")
+        return not (limits.skip_check_when_unanimous and unanimous)
+
+    def after_result(state: GraphState) -> str:
+        """After the executor or the vote: check the rows, explain them, repair or stop."""
+        if not state.get("sql_error"):
+            if over_budget(state):
+                return "step_limit"
+            return "result_check" if needs_check(state) else "explainer"
+        if state.get("repairs_used", 0) >= limits.max_repairs:
+            return "repair_budget_used"
+        return "step_limit" if over_budget(state) else "repair"
+
+    def after_check(state: GraphState) -> str:
+        if over_budget(state):
+            return "step_limit"
+        return "sql_writer" if state.get("sql_error") else "explainer"
+
+    def after_budget(state: GraphState) -> str:
+        return "explainer" if state.get("result") and not state.get("sql_error") else END
 
     def after_retrieve(state: GraphState) -> str:
         if over_budget(state):
@@ -649,8 +888,14 @@ def build_graph(
         ("sql_checker", sql_checker),
         ("executor", executor),
         ("explainer", explainer),
+        ("values", values),
+        ("vote", vote_node),
+        ("result_check", result_check),
     ]:
-        builder.add_node(name, fn, timeout=limits.timeouts.get(name))
+        timeout = limits.timeouts.get(name)
+        if name == "sql_writer" and timeout is not None and many:
+            timeout += 15.0 * (limits.candidates - 1)  # drafts share the rate limit
+        builder.add_node(name, fn, timeout=timeout)
     for name, fn in [
         ("off_topic", off_topic),
         ("repair", repair),
@@ -664,7 +909,10 @@ def build_graph(
         "router", after_router, ["off_topic", "schema", "retrieve", "step_limit"]
     )
     builder.add_conditional_edges(
-        "schema", after_schema, ["retrieve", "sql_writer", "step_limit"]
+        "schema", after_schema, ["values", "retrieve", "sql_writer", "step_limit"]
+    )
+    builder.add_conditional_edges(
+        "values", after_values, ["retrieve", "sql_writer", "step_limit"]
     )
     builder.add_conditional_edges(
         "retrieve", after_retrieve, ["rewrite_query", "doc_answer", "sql_writer", "step_limit"]
@@ -673,13 +921,20 @@ def build_graph(
         "rewrite_query", after_simple("retrieve"), ["retrieve", "step_limit"]
     )
     builder.add_conditional_edges(
-        "sql_writer", after_simple("sql_checker"), ["sql_checker", "step_limit"]
+        "sql_writer", after_writer, ["sql_checker", "vote", "step_limit"]
     )
     targets = ["repair", "repair_budget_used", "step_limit"]
     builder.add_conditional_edges("sql_checker", after_sql("executor"), ["executor", *targets])
-    builder.add_conditional_edges("executor", after_sql("explainer"), ["explainer", *targets])
+    for name in ("executor", "vote"):
+        builder.add_conditional_edges(
+            name, after_result, ["explainer", "result_check", *targets]
+        )
+    builder.add_conditional_edges(
+        "result_check", after_check, ["sql_writer", "explainer", "step_limit"]
+    )
     builder.add_edge("repair", "sql_writer")
-    for name in ("explainer", "doc_answer", "off_topic", "repair_budget_used", "step_limit"):
+    builder.add_conditional_edges("repair_budget_used", after_budget, ["explainer", END])
+    for name in ("explainer", "doc_answer", "off_topic", "step_limit"):
         builder.add_edge(name, END)
     return builder.compile(checkpointer=checkpointer)
 
@@ -694,18 +949,22 @@ class GraphResult(AgentResult):
     thread_id: str = ""
     route: str = ""
     knowledge_used: list[int] = field(default_factory=list)  # correction ids the writer saw
+    vote: dict = field(default_factory=dict)  # {"candidates", "ran", "votes"} in accuracy mode
+    checks_used: int = 0  # result checks run
 
 
 class GraphAgent:
     """Runs the compiled graph for one question and returns a GraphResult."""
 
     def __init__(self, llms: dict[str, Any], tools: MCPTools, *, limits: GraphLimits | None = None,
-                 checkpointer=None, knowledge: KnowledgeStore | None = None):
+                 checkpointer=None, knowledge: KnowledgeStore | None = None,
+                 examples: ExampleStore | None = None):
         self.limits = limits or GraphLimits()
         self.tools = tools
         self.knowledge = knowledge
         self.graph = build_graph(
-            llms, tools, limits=self.limits, checkpointer=checkpointer, knowledge=knowledge
+            llms, tools, limits=self.limits, checkpointer=checkpointer, knowledge=knowledge,
+            examples=examples,
         )
 
     async def arun(self, question: str, thread_id: str | None = None,
@@ -753,4 +1012,6 @@ class GraphAgent:
             thread_id=thread_id,
             route=state.get("route", ""),
             knowledge_used=list(state.get("knowledge_used", [])),
+            vote=dict(state.get("vote_info") or {}),
+            checks_used=state.get("checks_used", 0),
         )
