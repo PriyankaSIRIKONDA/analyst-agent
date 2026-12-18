@@ -17,7 +17,10 @@ confidence intervals, so the claim "it works" comes with a number and its uncert
   ran, because the database layer refuses everything except reads.
 - **Cost:** with `gemini-3.5-flash-lite`, the median is 27 s per BIRD question (20 s on the demo set), at
   about US$0.004 (US$0.002) at list price. The runs here used the free tier.
-- **Stack:** Python, LangGraph, LiteLLM, MCP, Postgres (data, SELECT-only role) or SQLite,
+- **Local model:** the same agent runs offline on Qwen2.5-3B served by llama.cpp on a laptop CPU:
+  25.0% (7/28) on the demo set, against 100% for Gemini on the 20 questions both runs share (see
+  [Local model](#local-model-llamacpp-and-mlflow-tracking)). Every run is logged in MLflow.
+- **Stack:** Python, LangGraph, LiteLLM, llama.cpp, MLflow, MCP, Postgres (data, SELECT-only role) or SQLite,
   pgvector (document search), FastAPI, Langfuse, Docker, pytest (272 tests in CI, Postgres
   included).
 
@@ -289,6 +292,7 @@ src/analyst_agent/
     security.py API keys (hashed) and per-key rate limits
     observability.py  Langfuse tracing, on when its keys are set
     knowledge.py   correction memory: verified queries and rules, approval, matching
+    accuracy.py    value search, candidate vote, result check, worked examples (graph add-ons)
     api.py      FastAPI app: /ask, /health, /ready, /corrections
     mcp_server.py  read-only MCP server over the same tools
 eval/
@@ -303,6 +307,7 @@ eval/
     benchmark.py      client benchmark: check their questions, run, one-page report
     benchmark_example.csv  the demo questions in the client spreadsheet format
     load_bird.py      builds a 150-question gold file and docs from the BIRD mini-dev download
+    make_examples.py  builds worked examples from the BIRD train set (no test databases or questions)
     injection.jsonl   20 adversarial questions
     run_injection.py  runs them against a copy of the database and counts writes
     check_regression.py  compares a run with eval/baseline.json (or a minimum accuracy)
@@ -401,6 +406,109 @@ compared as sets of raw tuples, with no rounding and ignoring row order and dupl
 
 Attribution: BIRD mini-dev (https://bird-bench.github.io/), licensed CC BY-SA 4.0. The data is not
 redistributed in this repository (`data/bird/` is git-ignored).
+
+### Accuracy mode (graph engine)
+
+The 54.1% runs used the v0 loop. The graph engine has four add-ons for accuracy, all off by
+default, switched on with `--accuracy` (or one by one). The evidence hint is already part of every
+run unless `--no-evidence` is given.
+
+- **Value search** (`--value-search`): before the SQL is written, each text column of the tables
+  shown to the writer is searched for words of the question and the hint (quoted strings and
+  capitalised names first). The writer then sees lines such as `sets.block: 'Ice Age'`, so it picks
+  the column that really holds the value and spells it as stored. It makes no model call and stops
+  starting new queries after 20 seconds.
+- **Candidates and a vote** (`--candidates N`): the writer drafts N queries, each with a different
+  approach in its prompt (plain, explicit joins, the hint translated literally, the grain of the
+  count, a CTE). All of them run, and the result most of them share wins (rows compared as sets,
+  floats rounded to 4 places). A repair writes one query, not N.
+- **Result check** (`--result-check`): a model looks at the rows (empty, duplicated, extra or missing
+  columns, impossible values) and can send the query back to the writer once with the problem. If
+  the fixed query fails, the checked result is kept. When every candidate agreed, the check is
+  skipped.
+- **Worked examples** (`--examples <file>`): the writer sees the 3 most similar solved questions
+  (BM25 on the question and hint). For BIRD, build the file from the BIRD train set, whose databases
+  are not in mini-dev; `eval/make_examples.py` also drops any record that shares a database or a
+  question with the gold file, and `run_eval.py` refuses an examples file that holds a test question.
+
+`--accuracy` means `--candidates 5 --value-search --result-check` with a step budget of 20. Each
+setting is recorded in the run file, and `--resume` refuses a file with other settings. To measure
+what the add-ons give, run the graph engine with and without them on the same questions and compare
+the two files (a graph run without them is the fair baseline, since 54.1% came from the v0 loop):
+
+```powershell
+.venv\Scripts\python eval\run_eval.py --engine graph --gold data\bird\bird150.jsonl --metric bird --sql-timeout 30 --min-interval 4 --out results\bird_graph.jsonl
+.venv\Scripts\python eval\run_eval.py --engine graph --accuracy --gold data\bird\bird150.jsonl --metric bird --sql-timeout 30 --min-interval 4 --out results\bird_accuracy.jsonl
+.venv\Scripts\python eval\analyze.py results\bird_graph.jsonl results\bird_accuracy.jsonl --exclude bird_701
+```
+
+With examples (download `train.zip` from the BIRD site and extract it first):
+
+```powershell
+.venv\Scripts\python eval\make_examples.py --train F:\Downloads\bird_train
+.venv\Scripts\python eval\run_eval.py --engine graph --accuracy --examples data\bird\train_examples.jsonl --gold data\bird\bird150.jsonl --metric bird --sql-timeout 30 --min-interval 4 --out results\bird_accuracy_ex.jsonl
+```
+
+Accuracy mode makes about 9 model calls per question instead of 3 (router, 5 drafts, sometimes a
+check and a second write, explainer), so it costs several times more per question and takes longer
+under `--min-interval`. Each row records the vote (`candidates`, `ran`, `votes`) and the number of
+checks.
+
+## Local model (llama.cpp) and MLflow tracking
+
+The agent can also run on a small open model served on the laptop, with no API key and no data
+leaving the machine. LiteLLM talks to any OpenAI-compatible server, so this is configuration, not
+agent code: `MODEL_API_BASE` points the main model at the server (the fallback model, if any, keeps
+its provider's own endpoint), and every run file records it in `config.model_api_base`, so
+`--resume` never mixes a local run with a cloud run.
+
+Setup used here: llama.cpp `llama-server` (release b13435, CPU build, under WSL Ubuntu) serving
+`qwen2.5-3b-instruct-q4_k_m.gguf` (Qwen2.5-3B-Instruct, 4-bit, 2.0 GB) on an Intel Core i5-1335U
+laptop with 16 GB of RAM and no GPU. `--jinja` makes the server use the model's own chat template,
+which it needs for tool calls.
+
+```bash
+llama-server -m qwen2.5-3b-instruct-q4_k_m.gguf --alias qwen2.5-3b-instruct --jinja \
+  --host 127.0.0.1 --port 8080 -c 16384 -t 8
+MODEL=openai/qwen2.5-3b-instruct MODEL_API_BASE=http://127.0.0.1:8080/v1 LLM_TIMEOUT_S=300 \
+  python eval/run_eval.py --gold eval/demo_gold.jsonl --out results/demo_local_qwen3b.jsonl
+```
+
+The same code serves a vLLM server unchanged (`MODEL_API_BASE=http://<host>:8000/v1`); it has not
+been run with vLLM here, because vLLM needs an NVIDIA GPU.
+
+`eval/log_mlflow.py` logs finished run files to MLflow, one MLflow run per file: the run's config as
+params (model, server URL, engine, commit, ...), the same numbers as `analyze.py` as metrics
+(accuracy with its bootstrap CI, latency, tokens, how each question ended) and the run file as an
+artifact. MLflow is only needed by this script, so it can live in its own environment.
+
+```bash
+python eval/log_mlflow.py results/bird_full.jsonl results/bird_rules.jsonl --exclude bird_701 \
+  --experiment bird150-gemini
+mlflow ui --backend-store-uri sqlite:///mlflow.db     # http://localhost:5000
+```
+
+**Result (demo set, v0 loop, 18 Dec 2026).** Run file `results/demo_local_qwen3b.jsonl`, numbers
+from `analyze.py`, logged in MLflow next to the Gemini runs.
+
+| Model | Where it ran | Questions | Accuracy | 95% CI | Median latency |
+|---|---|---|---|---|---|
+| Qwen2.5-3B-Instruct Q4_K_M | llama.cpp, laptop CPU | 28 | 25.0% (7/28) | [10.7%, 39.4%] | 38 s |
+| Qwen2.5-3B-Instruct Q4_K_M | llama.cpp, laptop CPU | 20 shared | 35.0% (7/20) | [15.0%, 55.0%] | 43 s |
+| gemini-3.5-flash-lite | Google API (free tier) | 20 shared | 100.0% (20/20) | [100.0%, 100.0%] | 20 s |
+
+On the 20 questions both runs share, the local model is 65 points lower (paired 95% CI
+[−85, −45]). The Gemini run is from an earlier commit (f59ef08) on the original 20 questions, before
+the demo set grew to 28; the 8 newer questions (all of them need a document) were not rerun on
+Gemini, to save the free-tier quota. The local model got 4 of 6 easy questions right, 3 of 14 medium
+and hard ones, and none of the 8 that need a document.
+
+Why it fails: of its 21 wrong answers, 11 are SQL errors on tables or columns that do not exist
+(`revenues`, `sales`, `price`) although it had just listed the schema, 4 end without any SQL, and 6
+run but return the wrong rows. The SQL repair loop fired about once per question and rarely
+recovered. Each question cost about 3,100 prompt tokens and no API fee; p95 latency was 130 s. A 3B
+model on a CPU is enough to show the agent and harness run fully offline, but not to answer these
+questions reliably; a 7B+ model on a GPU (for example under vLLM) is the next thing to measure.
 
 ## Prompt-injection test
 

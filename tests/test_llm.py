@@ -122,3 +122,31 @@ def test_litellm_maps_a_forced_tool_for_gemini():
     calling = config["functionCallingConfig"]
     assert calling["mode"] == "ANY"
     assert calling["allowed_function_names"] == ["final_answer"]
+
+
+def test_a_local_server_url_is_sent_for_the_main_model_only(monkeypatch, sleeps):
+    """MODEL_API_BASE points the main model at llama.cpp or vLLM; the fallback keeps its own."""
+    monkeypatch.setenv("MODEL_API_BASE", "http://localhost:8080/v1")
+    monkeypatch.delenv("MODEL_API_KEY", raising=False)
+    seen = []
+
+    def fake_completion(**kw):
+        seen.append(kw)
+        if kw["model"] == "openai/qwen":
+            raise litellm.InternalServerError("down", "openai", "qwen")
+        return _response()
+
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    client = LiteLLMClient(model="openai/qwen", fallback_model="groq/y", backoff_s=())
+    client.complete([], [])
+    assert seen[0]["api_base"] == "http://localhost:8080/v1"
+    assert seen[0]["api_key"] == "local"  # the OpenAI client needs some key
+    assert "api_base" not in seen[1] and "api_key" not in seen[1]
+
+
+def test_no_server_url_means_the_provider_default(monkeypatch, sleeps):
+    monkeypatch.delenv("MODEL_API_BASE", raising=False)
+    seen = []
+    monkeypatch.setattr(litellm, "completion", lambda **kw: seen.append(kw) or _response())
+    LiteLLMClient(model="gemini/x").complete([], [])
+    assert "api_base" not in seen[0] and "api_key" not in seen[0]

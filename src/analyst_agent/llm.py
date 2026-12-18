@@ -75,8 +75,13 @@ class LiteLLMClient:
         fallback_model: str | None = None,
         request_timeout_s: float | None = None,
         backoff_s: tuple[float, ...] = RETRY_BACKOFF_S,
+        api_base: str | None = None,
     ):
         self.model = model or os.getenv("MODEL") or DEFAULT_MODEL  # empty MODEL -> default
+        # A self-hosted OpenAI-compatible server for the main model, e.g. llama.cpp's
+        # llama-server or vLLM at http://localhost:8080/v1 with MODEL=openai/<name>.
+        # The fallback model keeps its provider's own endpoint.
+        self.api_base = api_base or os.getenv("MODEL_API_BASE") or None
         self.temperature = temperature
         self.min_interval_s = min_interval_s  # minimum gap between two calls (rate limits)
         # Tried once when the main model still fails after its retries (e.g. a Groq model).
@@ -119,6 +124,10 @@ class LiteLLMClient:
             kwargs["tool_choice"] = tool_choice
         if self.request_timeout_s is not None:
             kwargs["timeout"] = self.request_timeout_s
+        if self.api_base and model == self.model:
+            kwargs["api_base"] = self.api_base
+            # A local server ignores the key, but the OpenAI client refuses to start without one.
+            kwargs["api_key"] = os.getenv("MODEL_API_KEY") or "local"
         return kwargs
 
     def _models(self) -> list[str]:

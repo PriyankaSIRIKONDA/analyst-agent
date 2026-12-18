@@ -13,6 +13,8 @@ Examples:
     python eval/run_eval.py --pg --oracle        # Postgres (SQL_DATABASE_URL), gold_sql_pg
     python eval/run_eval.py --pg --engine graph --docs-store pgvector   # + pgvector docs
     python eval/run_eval.py --engine graph --knowledge results/knowledge  # + approved corrections
+    python eval/run_eval.py --engine graph --accuracy   # 5 candidates + vote, value search, check
+    python eval/run_eval.py --engine graph --accuracy --examples data/bird/train_examples.jsonl
 
 A gold row may carry "db", "docs" and "evidence". "db" and "docs" replace --db and --docs for
 that row; "evidence" is appended to the question as a hint unless --no-evidence is given.
@@ -37,6 +39,7 @@ import os  # noqa: E402
 
 from dotenv import load_dotenv  # noqa: E402
 
+from analyst_agent.accuracy import ExampleStore  # noqa: E402
 from analyst_agent.agent import MAX_REPAIRS, MAX_STEPS, Agent  # noqa: E402
 from analyst_agent.db import DEFAULT_TIMEOUT_S  # noqa: E402
 from analyst_agent.graph import GraphAgent, GraphLimits  # noqa: E402
@@ -94,6 +97,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--knowledge", type=Path, default=None,
                         help="Folder of approved corrections from make_corrections.py "
                              "(<db_id>.db per database, default.db otherwise). Graph engine only")
+    accuracy = parser.add_argument_group("accuracy add-ons (graph engine only)")
+    accuracy.add_argument("--accuracy", action="store_true",
+                          help="Shortcut: --candidates 5 --value-search --result-check, "
+                               "and a step budget of 20")
+    accuracy.add_argument("--candidates", type=int, default=None,
+                          help="Candidate queries drafted per question; more than 1 adds a vote")
+    accuracy.add_argument("--value-search", action="store_true",
+                          help="Look up stored values that match words of the question")
+    accuracy.add_argument("--result-check", action="store_true",
+                          help="A model reviews the rows and can send a query back once")
+    accuracy.add_argument("--examples", type=Path, default=None,
+                          help="JSONL of solved questions from other databases "
+                               "(eval/make_examples.py); the 3 most similar are shown")
     parser.add_argument("--stop-after-errors", type=int, default=3,
                         help="Stop after this many model errors in a row (0: never stop)")
     return parser.parse_args(argv)
@@ -140,6 +156,7 @@ class Resources:
         self.docs_store = docs_store
         self._dbs: dict[str, object] = {}
         self._docs: dict[str, DocsIndex] = {}
+        self.examples: ExampleStore | None = None  # solved questions for the writer (--examples)
 
     def database(self, item: dict):
         target = self.pg_url or str(item.get("db") or self.default_db)
@@ -188,11 +205,15 @@ def oracle_llm(gold_sql: str) -> FakeLLM:
     ])
 
 
-def oracle_graph_llms(gold_sql: str) -> dict:
-    """Scripted models for the graph: route to SQL, write the gold SQL, answer 'oracle'."""
+def oracle_graph_llms(gold_sql: str, candidates: int = 1) -> dict:
+    """Scripted models for the graph: route to SQL, write the gold SQL (once per candidate),
+    answer 'oracle'. Every candidate agrees, so a result check is never needed; one 'ok' turn
+    is scripted for the checker all the same."""
+    write = tool_turn(("write_sql", {"sql": gold_sql, "tables_used": []}))
     return {
         "router": FakeLLM([tool_turn(("route", {"route": "sql"}))]),
-        "sql_writer": FakeLLM([tool_turn(("write_sql", {"sql": gold_sql, "tables_used": []}))]),
+        "sql_writer": FakeLLM([write] * max(candidates, 1)),
+        "checker": FakeLLM([tool_turn(("check_result", {"verdict": "ok"}))]),
         "explainer": FakeLLM([tool_turn(("final_answer", {"answer": "oracle"}))]),
         # a weak docs search asks for a better query: the oracle repeats the question
         "rewriter": FakeLLM([tool_turn(("search_query", {"query": ""}))]),
@@ -216,6 +237,12 @@ def build_config(args: argparse.Namespace, model: str) -> dict:
         "database": "postgres" if args.pg else "sqlite",
         "docs_store": args.docs_store,
         "knowledge": args.knowledge.name if args.knowledge else None,
+        "candidates": graph_limits(args).candidates,
+        "value_search": graph_limits(args).value_search,
+        "result_check": graph_limits(args).result_check,
+        "examples": args.examples.name if args.examples else None,
+        # Set when the model is served locally (llama.cpp, vLLM), so the run says where it ran.
+        "model_api_base": os.getenv("MODEL_API_BASE") or None,
         "git_commit": git_short_hash(),
     }
 
@@ -250,18 +277,34 @@ def run_question(
     }
 
 
+def graph_limits(args: argparse.Namespace) -> GraphLimits:
+    """The graph's budgets and accuracy add-ons from the command line."""
+    max_repairs = 0 if args.no_repair else MAX_REPAIRS
+    base = GraphLimits.accuracy() if getattr(args, "accuracy", False) else GraphLimits()
+    candidates = getattr(args, "candidates", None)
+    return GraphLimits(**{
+        **{f: getattr(base, f) for f in base.__dataclass_fields__},
+        "max_repairs": max_repairs,
+        "candidates": candidates if candidates is not None else base.candidates,
+        "value_search": base.value_search or getattr(args, "value_search", False),
+        "result_check": base.result_check or getattr(args, "result_check", False),
+    })
+
+
 def run_graph_question(item: dict, args: argparse.Namespace, resources: Resources, llms,
                        gold_sql: str):
     """The LangGraph engine, reaching the database through the MCP server (in process)."""
     db = resources.database(item)
     docs = resources.docs(item)
-    limits = GraphLimits(max_repairs=0 if args.no_repair else MAX_REPAIRS)
+    limits = graph_limits(args)
     question = question_text(item, use_evidence=not args.no_evidence)
 
     async def go():
         async with MCPTools.in_process(db, docs, args.sql_timeout) as tools:
-            agent = GraphAgent(llms or oracle_graph_llms(gold_sql), tools, limits=limits,
-                               knowledge=resources.knowledge(item))
+            models = llms or oracle_graph_llms(gold_sql, limits.candidates)
+            agent = GraphAgent(models, tools, limits=limits,
+                               knowledge=resources.knowledge(item),
+                               examples=resources.examples)
             return await agent.arun(question)
 
     return asyncio.run(go())
@@ -298,10 +341,14 @@ class StoppedEarly(RuntimeError):
 RESUME_KEYS = (
     "engine", "model", "use_docs", "use_repair", "use_evidence", "metric", "max_steps",
     "last_step_finish", "answer_rules", "sql_timeout", "gold", "database", "docs_store",
-    "knowledge",
+    "knowledge", "candidates", "value_search", "result_check", "examples", "model_api_base",
 )
 # Values of settings added later, for run files written before they existed.
-RESUME_DEFAULTS = {"engine": "loop", "database": "sqlite", "docs_store": "bm25", "knowledge": None}
+RESUME_DEFAULTS = {
+    "engine": "loop", "database": "sqlite", "docs_store": "bm25", "knowledge": None,
+    "candidates": 1, "value_search": False, "result_check": False, "examples": None,
+    "model_api_base": None,
+}
 
 
 def finished_rows(out_path: Path, config: dict) -> list[dict]:
@@ -335,6 +382,14 @@ def run_all(args: argparse.Namespace) -> Path:
         raise SystemExit("--knowledge needs --engine graph (the v0 loop has no corrections).")
     if args.knowledge is not None and not args.knowledge.is_dir():
         raise SystemExit(f"--knowledge {args.knowledge}: no such folder (make_corrections.py).")
+    uses_accuracy = (args.accuracy or args.candidates is not None or args.value_search
+                     or args.result_check or args.examples is not None)
+    if uses_accuracy and args.engine != "graph":
+        raise SystemExit("The accuracy add-ons need --engine graph.")
+    if args.candidates is not None and args.candidates < 1:
+        raise SystemExit("--candidates must be 1 or more.")
+    if args.examples is not None and not args.examples.is_file():
+        raise SystemExit(f"--examples {args.examples}: no such file (eval/make_examples.py).")
     if args.oracle:
         llm, model = None, "oracle"
     elif args.engine == "graph":
@@ -359,6 +414,15 @@ def run_all(args: argparse.Namespace) -> Path:
     resources = Resources(args.db, args.docs, use_docs=not args.no_docs, pg_url=pg_url,
                           docs_store=docs_store, knowledge_dir=args.knowledge)
     questions = load_gold(args.gold, args.limit)
+    if args.examples is not None:
+        resources.examples = ExampleStore.from_file(args.examples)
+        leaked = {e.question.strip().lower() for e in resources.examples.examples} & {
+            q["question"].strip().lower() for q in questions
+        }
+        if leaked:
+            raise SystemExit(f"--examples holds {len(leaked)} test question(s); rebuild it "
+                             "with eval/make_examples.py --exclude-gold.")
+        print(f"Examples: {len(resources.examples)} solved questions from {args.examples.name}")
 
     out_path = output_path(args)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -164,3 +164,17 @@ def test_resume_refuses_a_file_from_before_the_answer_rules(tmp_path):
     out.write_text(json.dumps({"id": "a", "status": "ok", "config": old_config}), encoding="utf-8")
     with pytest.raises(SystemExit):
         finished_rows(out, config)
+
+
+def test_a_local_model_server_is_recorded_and_checked_on_resume(tmp_path, monkeypatch):
+    """A run against llama.cpp must not resume a file written against the cloud API."""
+    monkeypatch.delenv("MODEL_API_BASE", raising=False)
+    cloud = build_config(parse_args([]), "openai/qwen")
+    assert cloud["model_api_base"] is None
+    monkeypatch.setenv("MODEL_API_BASE", "http://localhost:8080/v1")
+    local = build_config(parse_args([]), "openai/qwen")
+    assert local["model_api_base"] == "http://localhost:8080/v1"
+    out = tmp_path / "run.jsonl"
+    out.write_text(json.dumps({"id": "q1", "status": "ok", "config": cloud}) + "\n")
+    with pytest.raises(SystemExit):
+        finished_rows(out, local)

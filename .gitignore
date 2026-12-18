@@ -30,3 +30,8 @@ results/injection_*.jsonl
 
 # Client benchmarks: their questions, queries and results never go in git
 benchmark/
+
+# MLflow tracking store (eval/log_mlflow.py)
+mlflow.db
+mlruns/
+mlartifacts/
