@@ -13,6 +13,9 @@ Environment variables (all optional):
     MODEL_EXPLAINER     the model that turns rows into a short answer
     MODEL_FALLBACK      tried once when a node's model keeps failing (e.g. a Groq model)
     LLM_TIMEOUT_S       HTTP timeout of one model call, in seconds (default 30)
+    MODEL_API_BASE      URL of a self-hosted OpenAI-compatible server for MODEL, e.g.
+                        llama.cpp's llama-server: MODEL=openai/qwen2.5-3b-instruct,
+                        MODEL_API_BASE=http://localhost:8080/v1 (read by LiteLLMClient)
 """
 
 from __future__ import annotations

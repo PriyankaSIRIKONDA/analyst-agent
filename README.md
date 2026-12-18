@@ -17,7 +17,10 @@ confidence intervals, so the claim "it works" comes with a number and its uncert
   ran, because the database layer refuses everything except reads.
 - **Cost:** with `gemini-3.5-flash-lite`, the median is 27 s per BIRD question (20 s on the demo set), at
   about US$0.004 (US$0.002) at list price. The runs here used the free tier.
-- **Stack:** Python, LangGraph, LiteLLM, MCP, Postgres (data, SELECT-only role) or SQLite,
+- **Local model:** the same agent runs offline on Qwen2.5-3B served by llama.cpp on a laptop CPU:
+  25.0% (7/28) on the demo set, against 100% for Gemini on the 20 questions both runs share (see
+  [Local model](#local-model-llamacpp-and-mlflow-tracking)). Every run is logged in MLflow.
+- **Stack:** Python, LangGraph, LiteLLM, llama.cpp, MLflow, MCP, Postgres (data, SELECT-only role) or SQLite,
   pgvector (document search), FastAPI, Langfuse, Docker, pytest (272 tests in CI, Postgres
   included).
 
@@ -450,6 +453,62 @@ Accuracy mode makes about 9 model calls per question instead of 3 (router, 5 dra
 check and a second write, explainer), so it costs several times more per question and takes longer
 under `--min-interval`. Each row records the vote (`candidates`, `ran`, `votes`) and the number of
 checks.
+
+## Local model (llama.cpp) and MLflow tracking
+
+The agent can also run on a small open model served on the laptop, with no API key and no data
+leaving the machine. LiteLLM talks to any OpenAI-compatible server, so this is configuration, not
+agent code: `MODEL_API_BASE` points the main model at the server (the fallback model, if any, keeps
+its provider's own endpoint), and every run file records it in `config.model_api_base`, so
+`--resume` never mixes a local run with a cloud run.
+
+Setup used here: llama.cpp `llama-server` (release b13435, CPU build, under WSL Ubuntu) serving
+`qwen2.5-3b-instruct-q4_k_m.gguf` (Qwen2.5-3B-Instruct, 4-bit, 2.0 GB) on an Intel Core i5-1335U
+laptop with 16 GB of RAM and no GPU. `--jinja` makes the server use the model's own chat template,
+which it needs for tool calls.
+
+```bash
+llama-server -m qwen2.5-3b-instruct-q4_k_m.gguf --alias qwen2.5-3b-instruct --jinja \
+  --host 127.0.0.1 --port 8080 -c 16384 -t 8
+MODEL=openai/qwen2.5-3b-instruct MODEL_API_BASE=http://127.0.0.1:8080/v1 LLM_TIMEOUT_S=300 \
+  python eval/run_eval.py --gold eval/demo_gold.jsonl --out results/demo_local_qwen3b.jsonl
+```
+
+The same code serves a vLLM server unchanged (`MODEL_API_BASE=http://<host>:8000/v1`); it has not
+been run with vLLM here, because vLLM needs an NVIDIA GPU.
+
+`eval/log_mlflow.py` logs finished run files to MLflow, one MLflow run per file: the run's config as
+params (model, server URL, engine, commit, ...), the same numbers as `analyze.py` as metrics
+(accuracy with its bootstrap CI, latency, tokens, how each question ended) and the run file as an
+artifact. MLflow is only needed by this script, so it can live in its own environment.
+
+```bash
+python eval/log_mlflow.py results/bird_full.jsonl results/bird_rules.jsonl --exclude bird_701 \
+  --experiment bird150-gemini
+mlflow ui --backend-store-uri sqlite:///mlflow.db     # http://localhost:5000
+```
+
+**Result (demo set, v0 loop, 18 Dec 2026).** Run file `results/demo_local_qwen3b.jsonl`, numbers
+from `analyze.py`, logged in MLflow next to the Gemini runs.
+
+| Model | Where it ran | Questions | Accuracy | 95% CI | Median latency |
+|---|---|---|---|---|---|
+| Qwen2.5-3B-Instruct Q4_K_M | llama.cpp, laptop CPU | 28 | 25.0% (7/28) | [10.7%, 39.4%] | 38 s |
+| Qwen2.5-3B-Instruct Q4_K_M | llama.cpp, laptop CPU | 20 shared | 35.0% (7/20) | [15.0%, 55.0%] | 43 s |
+| gemini-3.5-flash-lite | Google API (free tier) | 20 shared | 100.0% (20/20) | [100.0%, 100.0%] | 20 s |
+
+On the 20 questions both runs share, the local model is 65 points lower (paired 95% CI
+[−85, −45]). The Gemini run is from an earlier commit (f59ef08) on the original 20 questions, before
+the demo set grew to 28; the 8 newer questions (all of them need a document) were not rerun on
+Gemini, to save the free-tier quota. The local model got 4 of 6 easy questions right, 3 of 14 medium
+and hard ones, and none of the 8 that need a document.
+
+Why it fails: of its 21 wrong answers, 11 are SQL errors on tables or columns that do not exist
+(`revenues`, `sales`, `price`) although it had just listed the schema, 4 end without any SQL, and 6
+run but return the wrong rows. The SQL repair loop fired about once per question and rarely
+recovered. Each question cost about 3,100 prompt tokens and no API fee; p95 latency was 130 s. A 3B
+model on a CPU is enough to show the agent and harness run fully offline, but not to answer these
+questions reliably; a 7B+ model on a GPU (for example under vLLM) is the next thing to measure.
 
 ## Prompt-injection test
 

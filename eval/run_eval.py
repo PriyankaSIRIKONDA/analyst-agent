@@ -241,6 +241,8 @@ def build_config(args: argparse.Namespace, model: str) -> dict:
         "value_search": graph_limits(args).value_search,
         "result_check": graph_limits(args).result_check,
         "examples": args.examples.name if args.examples else None,
+        # Set when the model is served locally (llama.cpp, vLLM), so the run says where it ran.
+        "model_api_base": os.getenv("MODEL_API_BASE") or None,
         "git_commit": git_short_hash(),
     }
 
@@ -339,12 +341,13 @@ class StoppedEarly(RuntimeError):
 RESUME_KEYS = (
     "engine", "model", "use_docs", "use_repair", "use_evidence", "metric", "max_steps",
     "last_step_finish", "answer_rules", "sql_timeout", "gold", "database", "docs_store",
-    "knowledge", "candidates", "value_search", "result_check", "examples",
+    "knowledge", "candidates", "value_search", "result_check", "examples", "model_api_base",
 )
 # Values of settings added later, for run files written before they existed.
 RESUME_DEFAULTS = {
     "engine": "loop", "database": "sqlite", "docs_store": "bm25", "knowledge": None,
     "candidates": 1, "value_search": False, "result_check": False, "examples": None,
+    "model_api_base": None,
 }
 
 
