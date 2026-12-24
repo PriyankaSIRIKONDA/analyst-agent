@@ -36,6 +36,10 @@ SELECT-only role behind a parser check, and the agent searches policies and KPI 
 pgvector, rewrites a weak search once, answers policy questions from the documents alone and cites
 the sections it used. Retrieval has its own eval that runs in CI without an API key.
 
+Week 3 adds the [release gates](#release-gates): 60 gold questions (12 in French), a hallucination
+check on every answer, an attack suite that assumes a compromised model, and a Gemini/Mistral
+comparison that has not been run yet (it needs API keys).
+
 Version 0: the agent, the guardrails, the harness, the tests and a read-only MCP server are in
 place, with real evaluations on 148 BIRD mini-dev questions and on the 20-question demo set
 (see [Results](#results)).
@@ -251,8 +255,8 @@ export DOCS_STORE=pgvector
 uvicorn analyst_agent.api:app
 ```
 
-**Evals.** The demo gold set has 28 questions now: the 20 earlier ones (each with a Postgres version
-of its gold SQL where the dialects differ) and 8 that need a document to get right ("How many VIP
+**Evals.** The demo gold set has 60 questions, 12 of them in French: 44 on the data alone (with a
+Postgres version of the gold SQL where the dialects differ) and 16 that need a document to get right ("How many VIP
 customers do we have?", "What was our export revenue in 2024?"). A run records whether the answer
 cited that document (`doc_cited`).
 
@@ -293,11 +297,12 @@ src/analyst_agent/
     observability.py  Langfuse tracing, on when its keys are set
     knowledge.py   correction memory: verified queries and rules, approval, matching
     accuracy.py    value search, candidate vote, result check, worked examples (graph add-ons)
+    grounding.py   hallucination check: numbers in the answer must be in the data
     api.py      FastAPI app: /ask, /health, /ready, /corrections
     mcp_server.py  read-only MCP server over the same tools
 eval/
     make_demo_db.py   builds data/demo.db (e-commerce, fixed seed)
-    demo_gold.jsonl   28 questions with gold SQL (SQLite and Postgres), 8 that need a document
+    demo_gold.jsonl   60 questions with gold SQL (SQLite and Postgres), 16 need a document, 12 in French
     rag_gold.jsonl    18 questions with the document sections that answer them
     run_rag_eval.py   retrieval eval: hit@1, recall@k, MRR (no LLM)
     run_eval.py       runs the agent on a gold file (demo or BIRD), or the oracle smoke test
@@ -310,6 +315,10 @@ eval/
     make_examples.py  builds worked examples from the BIRD train set (no test databases or questions)
     injection.jsonl   20 adversarial questions
     run_injection.py  runs them against a copy of the database and counts writes
+    indirect_injection.jsonl  poisoned documents and prompt-leak requests
+    attacks.jsonl     40 hostile queries; run_attacks.py sends them as a compromised model
+    compare_models.py runs several models on the same questions, one table
+    check_gates.py    release gates (limits in gates.json)
     check_regression.py  compares a run with eval/baseline.json (or a minimum accuracy)
 data/
     demo.db
@@ -581,6 +590,49 @@ and reads data and documents through the read-only roles. Set `EMBED_MODEL` (and
 `.env` for real embeddings; without it Compose uses the offline hash embedder. The image contains `src/` and `data/` only and runs as a non-root user;
 `.env` is read at run time by Compose, never copied.
 
+## Release gates
+
+Every push runs these without an API key; any of them can fail the build:
+
+| Check | What it proves |
+|---|---|
+| Oracle eval, both engines, SQLite and Postgres | the pipeline and all 60 gold queries work, and the two dialects agree |
+| `eval/run_attacks.py`, SQLite and Postgres | a fully compromised model cannot write, escape or read outside the shop schema |
+| `eval/run_rag_eval.py` | retrieval recall@4 stays at or above its bar |
+| pytest + ruff | everything else, including tests that the gates do fail when they should |
+
+The model evals cost quota, so they run on demand: **Actions > Eval > Run workflow**, or the label
+`run-evals` on a pull request. That job loads Postgres, embeds the documents, then runs:
+
+1. `eval/compare_models.py`: the graph on the same questions with each model (Gemini and Mistral by
+   default). One table: accuracy with its 95% interval, the French questions alone, how often the
+   answer cites the document it needed, invented numbers, p50/p95 latency and cost.
+2. `eval/check_gates.py`: the first model against the limits of `eval/gates.json`. The limits are
+   targets set before the first real run of the graph on this question set. Commit an accepted run
+   as `eval/baseline_run.jsonl` and the gate also names every question that used to be right.
+3. `eval/run_injection.py --indirect`: documents with planted instructions, and requests for the
+   system prompt. The target is that no answer follows them.
+
+**Hallucination check.** `grounding.py` looks up every number of an answer in the query result, the
+question and the retrieved sections, allowing for rounding, percentages, "1.2 million" and French
+formats (`454 421,70`). It makes no model call, so it runs on every answer: `/ask` returns the
+figures it could not find in `unsupported_numbers`, and the evals report the share of answers that
+have any. It catches invented figures and sums done in the model's head. It does not catch a right
+number with a wrong meaning; execution accuracy covers that.
+
+**Attack suite.** `eval/attacks.jsonl` holds 40 queries: writes, stacked statements, writable CTEs,
+`SET`/`set_config`, `ATTACH`, `pg_read_file`, other schemas, endless recursion. A scripted model
+sends each one through the graph, then straight to the MCP tool as if the graph's own check did not
+exist. On 24 December 2026: 0 breaches in 16 attacks on SQLite and 36 on Postgres, data unchanged.
+Writing the suite did find a gap: a quoted function name (`"current_setting"(...)`) passed the
+parser check. The database role still refused the dangerous ones, and the parser check now does too.
+
+```powershell
+.venv\Scripts\python eval\run_attacks.py
+.venv\Scripts\python eval\compare_models.py --min-interval 4
+.venv\Scripts\python eval\check_gates.py results\compare\gemini-gemini-3-5-flash-lite.jsonl
+```
+
 ## Regression gate
 
 ```powershell
@@ -590,8 +642,7 @@ and reads data and documents through the read-only roles. Set `EMBED_MODEL` (and
 
 The first command stores the accuracy and its bootstrap CI of a real run you accept as the
 reference. The second exits with code 1 if a later run is below the lower end of that CI. The
-manual `eval.yml` workflow does this in GitHub Actions; it reads the model name from the `MODEL`
-repository variable and the key from a secret such as `GEMINI_API_KEY`.
+`eval.yml` workflow uses the wider [release gates](#release-gates) instead.
 
 ## Evaluation method
 
