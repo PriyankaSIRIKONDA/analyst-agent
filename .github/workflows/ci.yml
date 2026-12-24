@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -48,6 +51,9 @@ jobs:
           python eval/run_eval.py --oracle --engine graph --out results/ci/oracle_graph.jsonl
           python eval/check_regression.py results/ci/oracle_graph.jsonl --min-accuracy 1.0
 
+      - name: Attack suite on SQLite (compromised model, no API key)
+        run: python eval/run_attacks.py --out results/ci/attacks_sqlite.json
+
       - name: Load the demo data and the documents into Postgres
         env:
           # the SELECT-only roles that pg_setup creates (local default passwords), and the
@@ -71,6 +77,11 @@ jobs:
             --out results/ci/oracle_pg_graph.jsonl
           python eval/check_regression.py results/ci/oracle_pg_graph.jsonl --min-accuracy 1.0
 
+      - name: Attack suite on Postgres (compromised model, SELECT-only role)
+        env:
+          SQL_DATABASE_URL: postgresql://analyst_sql:analyst-sql-local-only@localhost:5432/analyst
+        run: python eval/run_attacks.py --pg --out results/ci/attacks_pg.json
+
       - name: Retrieval eval (no LLM), gated on recall@4
         env:
           # the SELECT-only roles that pg_setup creates (local default passwords), and the
@@ -82,6 +93,16 @@ jobs:
           python eval/run_rag_eval.py --min-recall 0.9 --out results/ci/rag_bm25.json
           python eval/run_rag_eval.py --store pgvector --min-recall 0.85 \
             --out results/ci/rag_pgvector_hash.json
+
+      - name: Load smoke test (scripted model), no error allowed
+        run: python eval/load_test.py --users 20 --seconds 6 --model-latency 0.2 --out results/ci/load.json
+
+      - name: Keep the eval reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-evals
+          path: results/ci/
 
   docker:
     runs-on: ubuntu-latest

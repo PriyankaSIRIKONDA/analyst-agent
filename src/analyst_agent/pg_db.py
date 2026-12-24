@@ -22,6 +22,7 @@ from __future__ import annotations
 import atexit
 import datetime as dt
 import logging
+import os
 import uuid
 from decimal import Decimal
 
@@ -65,7 +66,7 @@ _WRITE_NODES = (
 
 def _function_name(node: exp.Func) -> str:
     if isinstance(node, exp.Anonymous):
-        return str(node.this).lower()
+        return node.name.lower()  # the bare name, also for a quoted "pg_sleep"(1)
     return node.sql_name().lower()
 
 
@@ -212,6 +213,22 @@ class PostgresDatabase:
         # psycopg would read a '%' as a placeholder without params; this keeps it literal.
         return self._query(cleaned.replace("%", "%%"), (), limit=limit, timeout_s=timeout_s)
 
+    def estimate(self, sql: str) -> dict:
+        """The planner's estimate for one model-written query, without running it.
+
+        ``{"ok": True, "cost": float, "rows": int}``. The cost has no unit; it is good for
+        comparing a query with a limit (policy.py), not for predicting seconds."""
+        try:
+            cleaned = check_postgres_sql(sql, self.schema)
+        except SqlRejected as exc:
+            return {"ok": False, "error": str(exc)}
+        plan = self._query("EXPLAIN (FORMAT JSON) " + cleaned.replace("%", "%%"), (),
+                           limit=1, timeout_s=DEFAULT_TIMEOUT_S)
+        if not plan["ok"]:
+            return plan
+        top = plan["rows"][0][0][0]["Plan"]
+        return {"ok": True, "cost": float(top["Total Cost"]), "rows": int(top["Plan Rows"])}
+
     # ------------------------------------------------- schema helpers (trusted code)
     def list_tables(self) -> list[str]:
         result = self._query(
@@ -277,11 +294,12 @@ class PostgresDatabase:
         }
 
 
-def open_database(target: str, schema: str = DEFAULT_SCHEMA):
-    """A SQLite file path or a postgresql:// URL -> a read-only database object."""
+def open_database(target: str, schema: str | None = None):
+    """A SQLite file path or a postgresql:// URL -> a read-only database object.
+    The Postgres schema is `schema`, else SQL_SCHEMA, else the demo's."""
     target = str(target)
     if target.startswith(("postgresql://", "postgres://")):
-        return PostgresDatabase(target, schema)
+        return PostgresDatabase(target, schema or os.getenv("SQL_SCHEMA") or DEFAULT_SCHEMA)
     from analyst_agent.db import Database
 
     return Database(target)
