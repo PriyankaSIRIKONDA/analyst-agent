@@ -247,3 +247,29 @@ def test_an_answer_without_real_citations_is_replaced(pgdb, store):
     }
     result = run_graph(pgdb, store, llms, "Do you offer a warranty on refunds?")
     assert result.answer.answer == NOT_IN_DOCS_ANSWER and result.answer.citations == []
+
+
+def test_an_expensive_query_waits_for_approval(pgdb, store):
+    """The planner's estimate decides, before anything runs."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from analyst_agent.policy import Policy, Role
+
+    big = "SELECT COUNT(*) FROM order_items a CROSS JOIN order_items b"
+    llms = {
+        "router": FakeLLM([tool_turn(("route", {"route": "sql"}))]),
+        "sql_writer": FakeLLM([tool_turn(("write_sql", {"sql": big, "tables_used": []}))]),
+        "explainer": FakeLLM([]),
+    }
+    assert pgdb.estimate(big)["cost"] > 1000 > pgdb.estimate("SELECT 1")["cost"]
+
+    async def go():
+        async with MCPTools.in_process(pgdb, store) as tools:
+            policy = Policy({"clerk": Role("clerk", approval_cost=1000)})
+            agent = GraphAgent(llms, tools, checkpointer=InMemorySaver(), policy=policy)
+            return await agent.arun("How many pairs?", role="clerk", thread_id="t")
+
+    result = asyncio.run(go())
+    assert result.status == "needs_approval" and result.rows == []
+    ran = [c["arguments"]["sql"] for c in result.tool_calls if c["name"] == "run_sql"]
+    assert all(sql.endswith("LIMIT 0") for sql in ran)  # only the check, which reads no row

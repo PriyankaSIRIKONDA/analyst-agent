@@ -46,6 +46,7 @@ article { background: var(--surface); border: 1px solid var(--line); border-radi
   padding: 20px; margin-top: 16px; }
 article h2 { font-size: 15px; font-weight: 500; margin: 0 0 8px; color: var(--ink-2); }
 .answer { font-size: 19px; line-height: 1.45; margin: 0 0 12px; }
+.actions { display: flex; gap: 8px; margin-top: 12px; }
 .warning { color: var(--warn); font-size: 14px; margin: 0 0 12px; }
 .meta { color: var(--ink-2); font-size: 13px; margin: 12px 0 0; }
 details { border-top: 1px solid var(--line); padding: 10px 0 0; margin-top: 10px; }

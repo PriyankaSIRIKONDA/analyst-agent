@@ -212,6 +212,22 @@ class PostgresDatabase:
         # psycopg would read a '%' as a placeholder without params; this keeps it literal.
         return self._query(cleaned.replace("%", "%%"), (), limit=limit, timeout_s=timeout_s)
 
+    def estimate(self, sql: str) -> dict:
+        """The planner's estimate for one model-written query, without running it.
+
+        ``{"ok": True, "cost": float, "rows": int}``. The cost has no unit; it is good for
+        comparing a query with a limit (policy.py), not for predicting seconds."""
+        try:
+            cleaned = check_postgres_sql(sql, self.schema)
+        except SqlRejected as exc:
+            return {"ok": False, "error": str(exc)}
+        plan = self._query("EXPLAIN (FORMAT JSON) " + cleaned.replace("%", "%%"), (),
+                           limit=1, timeout_s=DEFAULT_TIMEOUT_S)
+        if not plan["ok"]:
+            return plan
+        top = plan["rows"][0][0][0]["Plan"]
+        return {"ok": True, "cost": float(top["Total Cost"]), "rows": int(top["Plan Rows"])}
+
     # ------------------------------------------------- schema helpers (trusted code)
     def list_tables(self) -> list[str]:
         result = self._query(
