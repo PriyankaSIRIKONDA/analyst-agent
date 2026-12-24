@@ -26,6 +26,7 @@ results/knowledge/
 # BIRD benchmark data (not redistributed), CI outputs, injection runs
 data/bird/
 results/ci/
+results/compare/
 results/injection_*.jsonl
 
 # Client benchmarks: their questions, queries and results never go in git
