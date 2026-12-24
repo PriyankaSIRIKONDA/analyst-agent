@@ -346,6 +346,34 @@ recovered. Each question cost about 3,100 prompt tokens and no API fee; p95 late
 model on a CPU is enough to show the agent and harness run fully offline, but not to answer these
 questions reliably; a 7B+ model on a GPU (for example under vLLM) is the next thing to measure.
 
+## Load test
+
+`eval/load_test.py` starts the real API and replaces only the model, which answers from the gold set
+after a fixed wait. Simulated users ask, read the answer and ask again. Each answer's row count is checked, so a
+fast wrong answer counts as an error. This measures the service, not a provider, and costs nothing.
+
+One process on a 4-CPU cloud machine that also ran the simulated users, 24 December 2026. Three model
+calls of 0.8 s per question, so 2.4 s is the least possible. About 9 seconds per row: read it as an
+order of magnitude.
+
+| Users at once | SQLite: answers/s | p50 | p95 | Postgres: answers/s | p50 | p95 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 3.8 | 2.53 s | 2.76 s | 3.6 | 2.67 s | 3.07 s |
+| 50 | 13.6 | 3.09 s | 3.98 s | 10.3 | 4.19 s | 5.29 s |
+| 100 | 23.0 | 3.51 s | 5.59 s | 12.5 | 7.50 s | 9.18 s |
+| 200 | 25.9 | 7.73 s | 9.49 s | 13.6 | 13.92 s | 14.66 s |
+
+No errors in any run. One process levels off near 25 answers a second on SQLite and 13 on Postgres
+(checkpoints, audit log and data all in Postgres there). After that, more users only wait longer. That
+is far above what a small business needs, and a provider's rate limit is reached first. To go further,
+run more processes; the rate limiter then needs a shared store.
+
+```bash
+python eval/load_test.py --users 10 50 100 200 --seconds 9
+```
+
+CI runs a short version on every push and fails on any error.
+
 ## Limitations
 
 - The BIRD results are one run per configuration, with one model, on 148 mini-dev questions, always with

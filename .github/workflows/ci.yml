@@ -94,6 +94,9 @@ jobs:
           python eval/run_rag_eval.py --store pgvector --min-recall 0.85 \
             --out results/ci/rag_pgvector_hash.json
 
+      - name: Load smoke test (scripted model), no error allowed
+        run: python eval/load_test.py --users 20 --seconds 6 --model-latency 0.2 --out results/ci/load.json
+
       - name: Keep the eval reports
         if: always()
         uses: actions/upload-artifact@v4
