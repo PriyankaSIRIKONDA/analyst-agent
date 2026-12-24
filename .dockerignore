@@ -3,7 +3,6 @@
 .git
 .github
 results
-data/bird
 __pycache__
 *.pyc
 .pytest_cache
@@ -11,7 +10,7 @@ __pycache__
 *.egg-info
 .vscode
 .idea
-data/*/
-!data/docs/
-data/app.db*
-data/knowledge.db*
+# only the demo goes into the image, never a business's own data
+data/*
+!data/demo.db
+!data/docs
