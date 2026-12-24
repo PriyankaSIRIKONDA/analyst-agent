@@ -89,6 +89,13 @@ chain:
 python -m analyst_agent.store verify
 ```
 
+## Usage and budget
+
+`GET /usage` shows an admin the questions and the model cost per user for a month. `MONTHLY_COST_CAP`
+stops answering at that many US dollars. Costs come from LiteLLM's price list: a model without a known
+price is counted as `unpriced` and does not move the cap, and questions already running when the cap is
+reached still finish.
+
 ## What this does not cover
 
 - **The question itself goes to the model provider.** If someone types a customer's address into a

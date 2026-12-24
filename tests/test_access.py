@@ -3,6 +3,7 @@
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import jwt
 import pytest
@@ -46,7 +47,7 @@ def people(tmp_path):
 class Server:
     """The app with scripted SQL. `queries` are written in order, one per model call."""
 
-    def __init__(self, path, queries, tokens=None, limits=None):
+    def __init__(self, path, queries, tokens=None, limits=None, cost_cap=None):
         self.store = AppStore()
         self.llms = {
             "router": FakeLLM([tool_turn(("route", {"route": "sql"}))] * 9),
@@ -66,6 +67,7 @@ class Server:
                     keys=KeyStore({hash_key(n): n for n in ROLES}, roles=ROLES),
                     limiter=RateLimiter(per_minute=100, per_day=1000),
                     policy=policy, store=self.store, tokens=tokens,
+                    monthly_cost_cap=cost_cap,
                 )
 
         self.app = api.create_app(runtime)
@@ -189,6 +191,22 @@ def test_no_audit_no_answer(people, monkeypatch):
     monkeypatch.setattr(server.store, "audit", broken)
     with TestClient(server.app, raise_server_exceptions=False) as client:
         assert ask(client, "ann").status_code == 500
+
+
+def test_usage_and_monthly_cap(people):
+    server = Server(people, [LIST, "SELECT COUNT(*) FROM sales"], cost_cap=0.05)
+    with TestClient(server.app) as client:
+        for llm in server.llms.values():  # every model call costs one cent
+            llm.script = [replace(turn, cost_usd=0.01) for turn in llm.script]
+        waiting = ask(client, "max").json()  # router and writer: 2 cents
+        client.post(f"/approvals/{waiting['approval_id']}/approve", headers={"X-API-Key": "ada"})
+        ask(client, "ann")  # 3 more
+        assert client.get("/usage", headers={"X-API-Key": "ann"}).status_code == 403
+        usage = client.get("/usage", headers={"X-API-Key": "ada"}).json()
+        assert usage["questions"] == 2 and usage["cost_usd"] == pytest.approx(0.06)
+        assert {u["actor"]: u["questions"] for u in usage["users"]} == {"max": 1, "ann": 1}
+        refused = ask(client, "ann")
+    assert refused.status_code == 429 and "budget" in refused.json()["detail"]
 
 
 # ------------------------------------------------------------------ tokens

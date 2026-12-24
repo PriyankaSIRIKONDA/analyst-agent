@@ -40,6 +40,10 @@ _TABLES = (
         requester TEXT NOT NULL, role TEXT NOT NULL, thread TEXT NOT NULL,
         question TEXT NOT NULL, sql TEXT NOT NULL, reasons TEXT NOT NULL,
         status TEXT NOT NULL, reviewer TEXT, decided_at TEXT)""",
+    """CREATE TABLE IF NOT EXISTS usage (
+        month TEXT NOT NULL, actor TEXT NOT NULL, questions INTEGER NOT NULL,
+        cost_usd DOUBLE PRECISION NOT NULL, unpriced INTEGER NOT NULL,
+        PRIMARY KEY (month, actor))""",
 )
 _AUDIT_FIELDS = ("at", "workspace", "actor", "role", "action", "status", "request_id", "detail")
 
@@ -163,6 +167,30 @@ class AppStore:
                 return count, row["id"]
             prev, count = row["hash"], count + 1
         return count, None
+
+    # ------------------------------------------------------------------ usage
+
+    def add_usage(self, actor: str, cost_usd: float | None, questions: int = 1) -> None:
+        """Count one question. `cost_usd` None: the model has no known price."""
+        with self._write() as run:
+            run(
+                "INSERT INTO usage (month, actor, questions, cost_usd, unpriced) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT (month, actor) DO UPDATE SET "
+                "questions = usage.questions + excluded.questions, "
+                "cost_usd = usage.cost_usd + excluded.cost_usd, "
+                "unpriced = usage.unpriced + excluded.unpriced",
+                (now()[:7], actor, questions, cost_usd or 0.0, int(cost_usd is None)),
+            )
+
+    def usage(self, month: str | None = None) -> list[dict]:
+        """One row per user for a month (``2026-12``, default the current one, UTC)."""
+        return self._read("SELECT * FROM usage WHERE month = ? ORDER BY cost_usd DESC, actor",
+                          (month or now()[:7],))
+
+    def month_cost(self) -> float:
+        rows = self._read("SELECT SUM(cost_usd) AS total FROM usage WHERE month = ?",
+                          (now()[:7],))
+        return float(rows[0]["total"] or 0.0)
 
     # ------------------------------------------------------------------ approvals
 
