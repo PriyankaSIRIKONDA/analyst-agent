@@ -28,7 +28,7 @@ from analyst_agent.db import DEFAULT_TIMEOUT_S
 
 # What the server subprocess may see. API keys of the parent stay out, except the key of the
 # embedding provider when the server has to embed search queries (pgvector store).
-BASE_ENV = ("PATH", "PYTHONPATH", "HOME", "LANG", "SQL_DATABASE_URL")
+BASE_ENV = ("PATH", "PYTHONPATH", "HOME", "LANG", "SQL_DATABASE_URL", "SQL_SCHEMA")
 RAG_ENV = ("RAG_DATABASE_URL", "EMBED_MODEL", "EMBED_DIM")
 EMBED_KEYS = {"gemini/": "GEMINI_API_KEY", "mistral/": "MISTRAL_API_KEY"}
 

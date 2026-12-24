@@ -22,6 +22,7 @@ from __future__ import annotations
 import atexit
 import datetime as dt
 import logging
+import os
 import uuid
 from decimal import Decimal
 
@@ -293,11 +294,12 @@ class PostgresDatabase:
         }
 
 
-def open_database(target: str, schema: str = DEFAULT_SCHEMA):
-    """A SQLite file path or a postgresql:// URL -> a read-only database object."""
+def open_database(target: str, schema: str | None = None):
+    """A SQLite file path or a postgresql:// URL -> a read-only database object.
+    The Postgres schema is `schema`, else SQL_SCHEMA, else the demo's."""
     target = str(target)
     if target.startswith(("postgresql://", "postgres://")):
-        return PostgresDatabase(target, schema)
+        return PostgresDatabase(target, schema or os.getenv("SQL_SCHEMA") or DEFAULT_SCHEMA)
     from analyst_agent.db import Database
 
     return Database(target)
