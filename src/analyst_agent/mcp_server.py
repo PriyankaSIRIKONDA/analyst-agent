@@ -123,6 +123,20 @@ def build_server(
     def run_sql(sql: str) -> CallToolResult:
         return to_result(toolbox.call("run_sql", {"sql": sql}))
 
+    if hasattr(db, "estimate"):
+
+        @server.tool(
+            name="estimate_sql",
+            title="Estimate the cost of a query",
+            description=(
+                "Ask the database planner what a read-only query would cost, without running it. "
+                "Same rules as run_sql. Returns {ok, cost, rows}."
+            ),
+            annotations=READ_ONLY,
+        )
+        def estimate_sql(sql: str) -> CallToolResult:
+            return to_result(db.estimate(sql))
+
     if docs is not None:
         how = (
             "Hybrid (vector + keyword) search"

@@ -16,11 +16,13 @@ ENV PYTHONPATH=/app/src \
 
 # Never run as root in the container.
 RUN useradd --create-home --uid 10001 app
-# The correction memory is the one file the app writes; /app/state is its volume in compose.
+# What the app writes (corrections, audit log) lives in /app/state, a volume in compose.
 RUN mkdir -p /app/state && chown app /app/state
-ENV KNOWLEDGE_PATH=/app/state/knowledge.db
+ENV KNOWLEDGE_PATH=/app/state/knowledge.db \
+    APP_DB_PATH=/app/state/app.db
 USER app
 
 EXPOSE 8000
 
-CMD ["uvicorn", "analyst_agent.api:app", "--host", "0.0.0.0", "--port", "8000"]
+# Cloud Run gives the port in PORT. `exec` makes uvicorn process 1, so it receives SIGTERM.
+CMD ["sh", "-c", "exec uvicorn analyst_agent.api:app --host 0.0.0.0 --port ${PORT:-8000}"]
