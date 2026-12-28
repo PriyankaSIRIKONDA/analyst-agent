@@ -58,9 +58,51 @@ parser check. The database role still refused the dangerous ones, and the parser
 
 ## Results
 
-### BIRD mini-dev, 148 questions
+### BIRD mini-dev: LangGraph engine and accuracy mode
 
-Three runs of `gemini/gemini-3.5-flash-lite` on the BIRD gold file, 6-16 Nov 2026, with
+Three more runs on the same 148 questions, finished in December 2026, with the same model, metric, timeout and
+hints as `bird_full` below.
+
+| Run | What it is | Execution accuracy | 95% CI | Median latency | Cost per question |
+|---|---|---|---|---|---|
+| `bird_full` | v0 loop (November) | 54.1% (80/148) | [45.9%, 62.2%] | 27.2 s | US$0.0042 |
+| `bird_rules` | v0 loop + answer-shape rules | 58.8% (87/148) | [51.4%, 66.2%] | 27.6 s | US$0.0044 |
+| `bird_graph` | LangGraph engine, same rules | **66.9% (99/148)** | [58.8%, 75.0%] | 15.6 s | US$0.0020 |
+| `bird_accuracy` | LangGraph engine, `--accuracy` | 63.5% (94/148) | [56.1%, 71.6%] | 31.0 s | US$0.0064 |
+
+Costs are list prices computed by LiteLLM; the runs used the free tier. Paired differences:
+
+| Comparison | Difference | 95% CI | Questions fixed / broken |
+|---|---|---|---|
+| `bird_graph` minus `bird_full` | +12.8 points | [+5.4, +20.9] | 30 / 11 |
+| `bird_graph` minus `bird_rules` | +8.1 points | [+2.0, +14.9] | 19 / 7 |
+| `bird_rules` minus `bird_full` | +4.7 points | [-1.4, +12.2] | 18 / 11 |
+| `bird_accuracy` minus `bird_graph` | -3.4 points | [-8.8, +2.0] | 6 / 11 |
+
+Reports: [`bird_full_vs_graph.md`](../results/bird_full_vs_graph.md),
+[`bird_rules_vs_graph.md`](../results/bird_rules_vs_graph.md),
+[`bird_graph_vs_accuracy.md`](../results/bird_graph_vs_accuracy.md). The run files are next to them.
+
+- **The graph engine is better than the v0 loop**, and it costs less than half as much. The loop ran
+  out of steps on 29 questions in `bird_full` and 35 in `bird_rules`; the graph never
+  did, and it answered 13 and 16 of those correctly.
+- **Accuracy mode did not help.** It costs about three times as much as the plain graph and shows no
+  gain, so it stays off by default. Agreement between the drafts is not proof: when all of them gave
+  the same result, it was still wrong on 30 of 102 questions.
+- **These scores are not held out.** The answer-shape rules (select only the columns asked for, one row
+  when one thing is asked, follow the hint's formula) were written after reading the errors of the
+  November runs on these same questions. `bird_rules`, `bird_graph` and `bird_accuracy` all use them,
+  so their scores may be optimistic for new questions. The comparison between `bird_graph` and
+  `bird_rules` is fairer, because both have the rules.
+- **One gold query was rewritten for speed.** On SQLite 3.53 the gold query of `bird_518` takes 70 to 90
+  seconds, over the 30-second limit. `MATERIALIZED` was added to its `WITH` clause; it returns the same
+  546 rows in the same order in under 3 seconds. The model never sees the gold query.
+- `bird_701` is left out and `bird_138` is counted once, as in the November runs. `bird_rules` ran on commit
+  `196137f`, the two graph runs on `3a03f8e`.
+
+### BIRD mini-dev: v0 loop, 148 questions
+
+The first three runs of `gemini/gemini-3.5-flash-lite` on the BIRD gold file, 6-16 Nov 2026, with
 `--metric bird --sql-timeout 30` and the evidence hints on. Full reports:
 [`results/bird_full_vs_nodocs.md`](../results/bird_full_vs_nodocs.md) and
 [`results/bird_full_vs_norepair.md`](../results/bird_full_vs_norepair.md). The raw run files are
@@ -221,7 +263,8 @@ run unless `--no-evidence` is given.
 `--accuracy` means `--candidates 5 --value-search --result-check` with a step budget of 20. Each
 setting is recorded in the run file, and `--resume` refuses a file with other settings. To measure
 what the add-ons give, run the graph engine with and without them on the same questions and compare
-the two files (a graph run without them is the fair baseline, since 54.1% came from the v0 loop):
+the two files (a graph run without them is the fair baseline, since 54.1% came from the v0 loop).
+Measured on BIRD in December, the add-ons gave no gain: see [Results](#results).
 
 ```powershell
 .venv\Scripts\python eval\run_eval.py --engine graph --gold data\bird\bird150.jsonl --metric bird --sql-timeout 30 --min-interval 4 --out results\bird_graph.jsonl

@@ -23,7 +23,8 @@ The cost is strictness. An analyst cannot filter on an email address, even for a
 first version. They paid off by saying no: on 148 BIRD questions, neither the documents tool nor the SQL
 repair changed accuracy measurably (54.1%, with intervals that include zero difference). On the demo
 shop the documents did matter, 20 right against 16. So the benefit is in business definitions that the
-schema does not hold, not in general SQL skill.
+schema does not hold, not in general SQL skill. Later, five drafts with a vote and a result check
+cost three times as much and gave no gain (63.5% against 66.9%), so that mode stays off.
 
 **The same path for every client.** The graph reaches the database through this repository's own MCP
 server. It costs a few milliseconds per call, and any other MCP client gets the same read-only guard.

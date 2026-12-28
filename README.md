@@ -37,13 +37,17 @@ path, from the first export to a measured accuracy, is in [docs/onboarding.md](d
 
 | Evaluation | Model | Result |
 |---|---|---|
-| BIRD mini-dev, 148 hard questions on 11 databases | gemini-3.5-flash-lite, v0 loop | 54.1%, 95% CI [45.9%, 62.2%] |
+| BIRD mini-dev, 148 hard questions on 11 databases | gemini-3.5-flash-lite, LangGraph engine | 66.9%, 95% CI [58.8%, 75.0%] |
+| The same 148 questions, first version | gemini-3.5-flash-lite, v0 loop | 54.1%, 95% CI [45.9%, 62.2%] |
 | Demo shop, first 20 questions | gemini-3.5-flash-lite, v0 loop | 20/20 (16/20 without the documents) |
 | Demo shop, 28 questions, laptop CPU, offline | Qwen2.5-3B, v0 loop | 7/28 |
 | Document retrieval, 18 questions, recall@4 | BM25 and pgvector, no model | 0.94 |
 | Attack suite, SQLite and Postgres | none (scripted, compromised) | 0 breaches in 52 runs |
 | Load, one process, 100 users at once | none (scripted, 2.4 s of model time) | p50 3.5 s, p95 5.6 s, 0 errors |
 | LangGraph engine, 60 questions, Gemini and Mistral | | not run yet |
+
+On BIRD, three prompt rules in the new version were written after reading the first version's errors on
+these same questions, so 66.9% may be a little optimistic for new questions.
 
 Method, reports and what went wrong: [docs/evaluation.md](docs/evaluation.md).
 
