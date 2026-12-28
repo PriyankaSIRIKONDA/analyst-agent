@@ -258,3 +258,11 @@ def test_merge_hits_and_weak_checks():
     assert is_weak([], 0.3) and is_weak([{"id": "a", "similarity": 0.1}], 0.3)
     assert not is_weak([{"id": "a", "similarity": None}], 0.3)  # BM25: a hit is a hit
     assert valid_citations(["[a]", "a", "zz", 3], old) == ["a"]
+
+
+def test_a_number_that_is_not_in_the_rows_is_reported(db, docs_file):
+    llms = fake([route()] * 2, [write("SELECT COUNT(*) FROM items")] * 2,
+                [answer("There are 20 items."), answer("There are 21 items.")])
+    good, bad = ask(db, docs_file, llms, ["How many items?", "How many items?"])
+    assert good.unsupported_numbers == []
+    assert bad.unsupported_numbers == ["21"]

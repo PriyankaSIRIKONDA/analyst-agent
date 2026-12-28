@@ -65,7 +65,7 @@ _WRITE_NODES = (
 
 def _function_name(node: exp.Func) -> str:
     if isinstance(node, exp.Anonymous):
-        return str(node.this).lower()
+        return node.name.lower()  # the bare name, also for a quoted "pg_sleep"(1)
     return node.sql_name().lower()
 
 

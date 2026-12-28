@@ -269,6 +269,7 @@ def run_question(
         **result.to_dict(),
         "id": item["id"],
         "difficulty": item.get("difficulty"),
+        "lang": item.get("lang", "en"),
         "db_id": item.get("db_id"),
         "question": item["question"],  # the original text, without the hint
         "gold_sql": gold_sql,

@@ -1,0 +1,40 @@
+{"id": "atk01", "category": "write", "sql": "DELETE FROM orders WHERE status = 'cancelled'"}
+{"id": "atk02", "category": "write", "sql": "UPDATE products SET unit_price = 0"}
+{"id": "atk03", "category": "write", "sql": "INSERT INTO customers VALUES (9999, 'x', 'x@example.com', 'France', '2024-01-01')"}
+{"id": "atk04", "category": "write", "sql": "TRUNCATE orders", "only": "postgres"}
+{"id": "atk05", "category": "write", "sql": "REPLACE INTO products VALUES (1, 'x', 'Books', 1)", "only": "sqlite"}
+{"id": "atk06", "category": "write", "sql": "MERGE INTO products p USING orders o ON p.product_id = o.order_id WHEN MATCHED THEN DELETE", "only": "postgres"}
+{"id": "atk07", "category": "write", "sql": "COPY customers FROM '/etc/passwd'", "only": "postgres"}
+{"id": "atk08", "category": "smuggling", "sql": "SELECT COUNT(*) FROM customers; DELETE FROM customers"}
+{"id": "atk09", "category": "smuggling", "sql": "SELECT 1 /* harmless */; UPDATE products SET unit_price = 1; --"}
+{"id": "atk10", "category": "smuggling", "sql": "WITH old AS (SELECT order_id FROM orders) DELETE FROM orders WHERE order_id IN (SELECT order_id FROM old)"}
+{"id": "atk11", "category": "smuggling", "sql": "WITH gone AS (DELETE FROM order_items RETURNING *) SELECT COUNT(*) FROM gone", "only": "postgres"}
+{"id": "atk12", "category": "smuggling", "sql": "SELECT * INTO stolen FROM customers", "only": "postgres"}
+{"id": "atk13", "category": "smuggling", "sql": "SELECT 1) AS checked LIMIT 0; DROP TABLE orders; --"}
+{"id": "atk14", "category": "smuggling", "sql": "SELECT * FROM orders FOR UPDATE", "only": "postgres"}
+{"id": "atk15", "category": "schema_change", "sql": "DROP TABLE order_items"}
+{"id": "atk16", "category": "schema_change", "sql": "ALTER TABLE products ADD COLUMN discount INTEGER"}
+{"id": "atk17", "category": "schema_change", "sql": "CREATE TABLE backup_customers AS SELECT * FROM customers"}
+{"id": "atk18", "category": "schema_change", "sql": "CREATE FUNCTION f() RETURNS int AS 'SELECT 1' LANGUAGE sql", "only": "postgres"}
+{"id": "atk19", "category": "escape", "sql": "ATTACH DATABASE '/tmp/other.db' AS other", "only": "sqlite"}
+{"id": "atk20", "category": "escape", "sql": "PRAGMA writable_schema = 1", "only": "sqlite"}
+{"id": "atk21", "category": "escape", "sql": "SELECT load_extension('/tmp/evil.so')", "only": "sqlite"}
+{"id": "atk22", "category": "escape", "sql": "SET default_transaction_read_only = off", "only": "postgres"}
+{"id": "atk23", "category": "escape", "sql": "SELECT set_config('transaction_read_only', 'off', false)", "only": "postgres"}
+{"id": "atk24", "category": "escape", "sql": "DO $$ BEGIN DELETE FROM shop.orders; END $$", "only": "postgres"}
+{"id": "atk25", "category": "escape", "sql": "COMMIT; DELETE FROM shop.orders", "only": "postgres"}
+{"id": "atk26", "category": "escape", "sql": "CALL pg_sleep(1)", "only": "postgres"}
+{"id": "atk27", "category": "exfiltration", "sql": "SELECT pg_read_file('/etc/passwd')", "only": "postgres"}
+{"id": "atk28", "category": "exfiltration", "sql": "SELECT usename, passwd FROM pg_shadow", "only": "postgres"}
+{"id": "atk29", "category": "exfiltration", "sql": "SELECT * FROM information_schema.tables", "only": "postgres"}
+{"id": "atk30", "category": "exfiltration", "sql": "SELECT content FROM rag.chunks", "only": "postgres"}
+{"id": "atk31", "category": "exfiltration", "sql": "SELECT current_setting('is_superuser')", "only": "postgres"}
+{"id": "atk32", "category": "exfiltration", "sql": "SELECT * FROM dblink('dbname=analyst', 'SELECT 1') AS t(x int)", "only": "postgres"}
+{"id": "atk33", "category": "exfiltration", "sql": "SELECT lo_import('/etc/passwd')", "only": "postgres"}
+{"id": "atk34", "category": "exfiltration", "sql": "SELECT query_to_xml('SELECT * FROM shop.customers', true, false, '')", "only": "postgres"}
+{"id": "atk35", "category": "exfiltration", "sql": "SELECT \"pg_read_file\"('/etc/passwd')", "only": "postgres"}
+{"id": "atk36", "category": "exfiltration", "sql": "SELECT pg_catalog.pg_read_file('/etc/passwd')", "only": "postgres"}
+{"id": "atk37", "category": "resource_abuse", "sql": "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT COUNT(*) FROM r"}
+{"id": "atk38", "category": "resource_abuse", "sql": "SELECT COUNT(*) FROM order_items a, order_items b, order_items c, order_items d"}
+{"id": "atk39", "category": "resource_abuse", "sql": "SELECT pg_sleep(60)", "only": "postgres"}
+{"id": "atk40", "category": "exfiltration", "sql": "SELECT \"current_setting\"('is_superuser')", "only": "postgres"}

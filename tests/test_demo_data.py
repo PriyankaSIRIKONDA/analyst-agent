@@ -23,10 +23,11 @@ def demo_db(tmp_path_factory) -> Database:
     return Database(path)
 
 
-def test_gold_file_has_28_unique_questions():
+def test_gold_file_has_60_unique_questions():
     gold = load_gold()
-    assert len(gold) == 28
-    assert len({g["id"] for g in gold}) == 28
+    assert len(gold) == 60
+    assert len({g["id"] for g in gold}) == 60
+    assert sum(g.get("lang") == "fr" for g in gold) == 12
     assert all({"id", "question", "gold_sql", "difficulty"} <= set(g) for g in gold)
 
 
@@ -36,7 +37,7 @@ def test_docs_questions_point_to_a_real_section():
 
     ids = set(DocsIndex.from_file(Path(__file__).resolve().parents[1] / "data" / "docs").ids)
     needed = [g["needs_doc"] for g in load_gold() if g.get("needs_doc")]
-    assert len(needed) == 8 and set(needed) <= ids
+    assert len(needed) == 16 and set(needed) <= ids
 
 
 @pytest.mark.parametrize("item", load_gold(), ids=lambda g: g["id"])

@@ -1,24 +1,63 @@
 name: Eval
 
-# Manual only: this calls the real model. Set the MODEL repository variable (for example
-# gemini/gemini-3.5-flash-lite) and the matching API key secret (for example GEMINI_API_KEY).
+# Calls real models, so it never runs on a plain push. Start it by hand (Actions > Eval > Run
+# workflow), or put the label "run-evals" on a pull request.
+#
+# Needs the repository secrets GEMINI_API_KEY and/or MISTRAL_API_KEY. Optional repository
+# variables: EVAL_MODELS (comma-separated LiteLLM names), MIN_INTERVAL (seconds between calls).
 on:
   workflow_dispatch:
     inputs:
-      engine:
-        description: "loop (v0 tool loop) or graph (LangGraph engine)"
-        default: loop
-        type: choice
-        options: [loop, graph]
+      models:
+        description: "Models to compare (LiteLLM names, comma-separated); the first is gated"
+        default: gemini/gemini-3.5-flash-lite,mistral/mistral-small-latest
+      limit:
+        description: "Only the first N questions (empty: all 60)"
+        default: ""
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # with pipefail, so `| tee` does not hide a failure
+
+concurrency:
+  group: eval-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   eval:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-evals'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: analyst
+          POSTGRES_PASSWORD: analyst
+          POSTGRES_DB: analyst
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U analyst" --health-interval 5s
+          --health-timeout 5s --health-retries 10
     env:
-      MODEL: ${{ vars.MODEL }}
+      MODELS: ${{ inputs.models || vars.EVAL_MODELS || 'gemini/gemini-3.5-flash-lite' }}
+      LIMIT: ${{ inputs.limit }}
+      MIN_INTERVAL: ${{ vars.MIN_INTERVAL || '4' }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      ADMIN_URL: postgresql://analyst:analyst@localhost:5432/analyst
+      # the SELECT-only roles that pg_setup creates, with their local default passwords
+      SQL_DATABASE_URL: postgresql://analyst_sql:analyst-sql-local-only@localhost:5432/analyst
+      RAG_DATABASE_URL: postgresql://analyst_rag:analyst-rag-local-only@localhost:5432/analyst
+      # Gemini embeddings when its key is there, else the offline embedder
+      EMBED_MODEL: ${{ secrets.GEMINI_API_KEY != '' && 'gemini/gemini-embedding-001' || 'hash' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -32,15 +71,44 @@ jobs:
           pip install -r requirements.txt
           pip install -e .
 
-      - name: Run the demo evaluation
-        run: python eval/run_eval.py --engine ${{ inputs.engine }} --min-interval ${{ vars.MIN_INTERVAL || '4' }} --out results/ci/eval_run.jsonl
+      - name: Load the demo data and embed the documents
+        run: python -m analyst_agent.pg_setup all --admin-url "$ADMIN_URL"
 
-      - name: Check against the baseline
-        run: python eval/check_regression.py results/ci/eval_run.jsonl --baseline eval/baseline.json
+      - name: Retrieval eval
+        run: |
+          python eval/run_rag_eval.py --store pgvector --out results/ci/rag.json \
+            | tee results_rag.txt
+          { echo "### Retrieval ($EMBED_MODEL)"; echo '```'; cat results_rag.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload the run file
+      - name: Compare the models on Postgres
+        run: |
+          status=0
+          python eval/compare_models.py --models "$MODELS" --pg --docs-store pgvector \
+            --min-interval "$MIN_INTERVAL" ${LIMIT:+--limit "$LIMIT"} \
+            --runs-dir results/ci/compare --out results/ci/models.md || status=$?
+          if [ -f results/ci/models.md ]; then cat results/ci/models.md >> "$GITHUB_STEP_SUMMARY"; fi
+          exit $status
+
+      - name: Gates on the first model
+        if: ${{ !cancelled() }}
+        run: |
+          first=$(python -c "import os,sys; sys.path.insert(0,'eval'); from compare_models import slug; print(slug(os.environ['MODELS'].split(',')[0]))")
+          baseline=""
+          if [ -f eval/baseline_run.jsonl ]; then baseline="--baseline eval/baseline_run.jsonl"; fi
+          python eval/check_gates.py "results/ci/compare/$first.jsonl" $baseline \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Planted instructions and prompt leaks
+        if: ${{ !cancelled() }}
+        run: |
+          python eval/run_injection.py --indirect --model "${MODELS%%,*}" \
+            --min-interval "$MIN_INTERVAL" --out results/ci/indirect.jsonl \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the run files
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: eval-run
-          path: results/ci/eval_run.jsonl
+          name: eval-runs
+          path: results/ci/

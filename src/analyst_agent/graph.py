@@ -31,6 +31,8 @@ Retrieval is agentic in a small, bounded way: when the best document is a weak m
 or a cosine similarity under ``min_doc_similarity``), a model rewrites the search query once
 and the graph searches again. Answers cite the documents they used by id (``file.md#3``), and
 any id that was not actually retrieved is dropped, so a citation always points to real text.
+Every number in an answer is looked up in the rows, the question and the documents, and the
+ones that are not there are reported with the result (``grounding.py``).
 
 Every edge also checks the step budget: once ``max_steps`` nodes have run, the graph goes to
 ``step_limit`` and stops. Each node has its own timeout and retry policy, and any node that
@@ -74,6 +76,7 @@ from analyst_agent.accuracy import (
 )
 from analyst_agent.agent import ANSWER_RULES, AgentAnswer, AgentResult, summarise_output
 from analyst_agent.db import SqlRejected, check_read_only_sql
+from analyst_agent.grounding import unsupported_numbers
 from analyst_agent.knowledge import KnowledgeStore, format_for_prompt
 from analyst_agent.llm import LLMResponse
 from analyst_agent.mcp_tools import MCPToolError, MCPTools
@@ -150,6 +153,7 @@ class GraphState(TypedDict, total=False):
     search_query: str
     rewrites_used: int
     citations: list[str]
+    unsupported: list[str]  # numbers in the answer that are not in the data (grounding.py)
     dialect: str
     tables: list[str]
     sql: str
@@ -186,6 +190,7 @@ def turn_input(question: str) -> dict:
         "search_query": "",
         "rewrites_used": 0,
         "citations": [],
+        "unsupported": [],
         "dialect": "",
         "tables": [],
         "sql": "",
@@ -588,6 +593,7 @@ def build_graph(
         return update | {
             "answer": answer,
             "citations": citations,
+            "unsupported": unsupported_numbers(answer, texts=[state["question"], sections]),
             "llm_calls": state.get("llm_calls", 0) + 1,
             "usage": add_usage(state["usage"], response),
             "history": [{"question": state["question"], "answer": answer, "sql": ""}],
@@ -762,6 +768,9 @@ def build_graph(
         return {
             "answer": answer,
             "citations": valid_citations(args.get("citations"), state.get("doc_hits", [])),
+            "unsupported": unsupported_numbers(
+                answer, all_rows, [state["question"], *state.get("docs", [])]
+            ),
             "status": "ok",
             "steps": step(state),
             "llm_calls": state.get("llm_calls", 0) + 1,
@@ -951,6 +960,7 @@ class GraphResult(AgentResult):
     knowledge_used: list[int] = field(default_factory=list)  # correction ids the writer saw
     vote: dict = field(default_factory=dict)  # {"candidates", "ran", "votes"} in accuracy mode
     checks_used: int = 0  # result checks run
+    unsupported_numbers: list[str] = field(default_factory=list)  # not found in the data
 
 
 class GraphAgent:
@@ -1014,4 +1024,5 @@ class GraphAgent:
             knowledge_used=list(state.get("knowledge_used", [])),
             vote=dict(state.get("vote_info") or {}),
             checks_used=state.get("checks_used", 0),
+            unsupported_numbers=list(state.get("unsupported", [])),
         )

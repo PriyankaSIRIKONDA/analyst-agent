@@ -1,0 +1,10 @@
+{
+  "min_accuracy": 0.8,
+  "min_accuracy_by_lang": {"fr": 0.7},
+  "max_hallucination_rate": 0.05,
+  "min_doc_citation_rate": 0.7,
+  "max_failed_rate": 0.05,
+  "max_p95_latency_ms": 60000,
+  "max_cost_per_question_usd": 0.01,
+  "max_newly_wrong": 5
+}

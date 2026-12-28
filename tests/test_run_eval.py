@@ -64,7 +64,7 @@ def test_oracle_scores_every_demo_question_correct(tmp_path):
     args = parse_args(["--oracle", "--out", str(out)])
     assert run_all(args) == out
     rows = load_gold(out)
-    assert len(rows) == 28
+    assert len(rows) == 60
     assert all(r["correct"] for r in rows)
     assert {r["config"]["model"] for r in rows} == {"oracle"}
     assert set(rows[0]["config"]) >= {

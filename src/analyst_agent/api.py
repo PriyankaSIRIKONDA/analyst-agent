@@ -155,6 +155,8 @@ class AskResponse(BaseModel):
     cost_usd: float | None
     # ids of the approved corrections the SQL writer was shown for this question
     corrections_used: list[int] = Field(default_factory=list)
+    # numbers in the answer that are not in the data it was written from: treat with care
+    unsupported_numbers: list[str] = Field(default_factory=list)
 
 
 class CorrectionRequest(BaseModel):
@@ -249,6 +251,7 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             "repairs": result.repairs_used,
             "cost_usd": result.cost_usd,
             "ms": round(result.latency_ms, 1),
+            "unsupported_numbers": len(result.unsupported_numbers),
             "error": result.error,  # full error in the log only
         }))
         if result.answer is None:
@@ -269,6 +272,7 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             latency_ms=result.latency_ms,
             cost_usd=result.cost_usd,
             corrections_used=result.knowledge_used,
+            unsupported_numbers=result.unsupported_numbers,
         )
 
     def knowledge_of(request: Request) -> KnowledgeStore:
