@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 KEY_PREFIX = "aa_"
+DEMO_PREFIX = "demo-"  # user names of public demo visitors
 
 
 def hash_key(key: str) -> str:
@@ -47,6 +48,8 @@ def parse_api_keys(value: str | None) -> dict[str, str]:
             continue
         name, sep, digest = entry.partition(":")
         digest = digest.strip().lower()
+        if name.strip().startswith(DEMO_PREFIX):
+            raise ValueError(f"API_KEYS names cannot start with {DEMO_PREFIX!r}")
         if not sep or not name.strip() or len(digest) != 64:
             raise ValueError(f"Bad API_KEYS entry {entry[:20]!r}: expected name:sha256hex")
         keys[digest] = name.strip()
@@ -116,6 +119,48 @@ class RateLimiter:
             window.append(now)
             self._day[who] = (today, count + 1)
         return None
+
+
+@dataclass
+class DemoAccess:
+    """Visitors of a public demo: no key, a small allowance each and a cap for all of them.
+
+    A visitor is a hash of their address, so the address itself is never stored or logged. The
+    shared cap is what bounds the model bill: addresses are cheap to change.
+    """
+
+    per_visitor: RateLimiter
+    everyone: RateLimiter
+    trust_proxy: bool = False
+    salt: str = field(default_factory=lambda: secrets.token_hex(16))
+
+    @classmethod
+    def from_env(cls) -> DemoAccess | None:
+        """None unless PUBLIC_DEMO=true."""
+        if os.getenv("PUBLIC_DEMO", "").lower() not in ("1", "true", "yes"):
+            return None
+        return cls(
+            per_visitor=RateLimiter(
+                per_minute=5, per_day=int(os.getenv("DEMO_QUERIES_PER_VISITOR") or 15)
+            ),
+            everyone=RateLimiter(
+                per_minute=20, per_day=int(os.getenv("DEMO_DAILY_CAP") or 150)
+            ),
+            trust_proxy=os.getenv("TRUST_PROXY", "").lower() in ("1", "true", "yes"),
+        )
+
+    def visitor(self, peer: str | None, forwarded_for: str | None) -> str:
+        """A name such as demo-3f2a9c1b04de. Behind a proxy (TRUST_PROXY=true) the address is
+        the last X-Forwarded-For entry, the one the proxy added; earlier ones can be made up."""
+        address = peer or "unknown"
+        if self.trust_proxy and forwarded_for:
+            address = forwarded_for.split(",")[-1].strip() or address
+        return DEMO_PREFIX + hash_key(self.salt + address)[:12]
+
+    def check(self, visitor: str) -> int | None:
+        """Count one question. Returns None if allowed, else the seconds to wait."""
+        wait = self.per_visitor.check(visitor)
+        return wait if wait is not None else self.everyone.check("everyone")
 
 
 def main(argv: list[str] | None = None) -> int:

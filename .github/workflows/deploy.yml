@@ -1,0 +1,78 @@
+name: Deploy
+
+# Cloud Run, by hand or when a version tag is pushed. One-time setup: deploy/setup_gcp.sh, which
+# prints the repository variables used here. No Google key is stored in GitHub.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write  # lets this job prove to Google which repository it runs in
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    if: vars.GCP_PROJECT != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SERVICE: analyst-agent
+      PROJECT: ${{ vars.GCP_PROJECT }}
+      REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_PROVIDER }}
+          service_account: analyst-agent-deploy@${{ vars.GCP_PROJECT }}.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Build and push the image
+        run: |
+          IMAGE="$REGION-docker.pkg.dev/$PROJECT/$SERVICE/api:$GITHUB_SHA"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Deploy a candidate without traffic
+        run: |
+          # The first deploy creates the service, and Cloud Run cannot hold its traffic back.
+          hold=()
+          if gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" \
+              >/dev/null 2>&1; then
+            hold=(--no-traffic)
+          fi
+          # One instance at most: the rate limits and the demo cap are counted in memory.
+          gcloud run deploy "$SERVICE" --project "$PROJECT" --region "$REGION" --quiet \
+            --image "$IMAGE" --tag candidate "${hold[@]}" \
+            --service-account "$SERVICE-run@$PROJECT.iam.gserviceaccount.com" \
+            --allow-unauthenticated --min-instances 0 --max-instances 1 --concurrency 20 \
+            --cpu 1 --memory 1Gi --timeout 180 --cpu-boost \
+            --set-env-vars "PUBLIC_DEMO=true,TRUST_PROXY=true,DEMO_DAILY_CAP=${{ vars.DEMO_DAILY_CAP || '150' }},MODEL=${{ vars.MODEL || 'gemini/gemini-3.5-flash-lite' }}" \
+            --set-secrets "GEMINI_API_KEY=$SERVICE-gemini-key:latest,API_KEYS=$SERVICE-api-keys:latest"
+          url=$(gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" \
+            --format json | jq -r '.status.traffic[] | select(.tag == "candidate") | .url')
+          echo "CANDIDATE=$url" >> "$GITHUB_ENV"
+
+      - name: Smoke test the candidate
+        run: python3 deploy/smoke_test.py "$CANDIDATE"
+
+      - name: Send it the traffic
+        run: |
+          gcloud run services update-traffic "$SERVICE" --project "$PROJECT" --region "$REGION" \
+            --to-tags candidate=100 --quiet
+          url=$(gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" \
+            --format 'value(status.url)')
+          echo "Live at $url" | tee -a "$GITHUB_STEP_SUMMARY"

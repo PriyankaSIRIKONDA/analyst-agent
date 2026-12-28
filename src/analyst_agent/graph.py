@@ -961,6 +961,17 @@ class GraphResult(AgentResult):
     vote: dict = field(default_factory=dict)  # {"candidates", "ran", "votes"} in accuracy mode
     checks_used: int = 0  # result checks run
     unsupported_numbers: list[str] = field(default_factory=list)  # not found in the data
+    # The rows behind the answer, for the API and the web page. Left out of to_dict(): an eval
+    # run file records the SQL, not the data.
+    columns: list[str] = field(default_factory=list)
+    rows: list[list] = field(default_factory=list)
+    truncated: bool = False
+
+    def to_dict(self) -> dict:
+        data = super().to_dict()
+        for name in ("columns", "rows", "truncated"):
+            data.pop(name)
+        return data
 
 
 class GraphAgent:
@@ -1007,6 +1018,7 @@ class GraphAgent:
                 citations=state.get("citations", []) if status == "ok" else [],
             )
         usage = state.get("usage") or {}
+        data = (state.get("result") or {}) if status == "ok" else {}
         return GraphResult(
             question=question,
             status=status,
@@ -1025,4 +1037,7 @@ class GraphAgent:
             vote=dict(state.get("vote_info") or {}),
             checks_used=state.get("checks_used", 0),
             unsupported_numbers=list(state.get("unsupported", [])),
+            columns=list(data.get("columns", [])),
+            rows=list(data.get("rows", [])),
+            truncated=bool(data.get("truncated")),
         )

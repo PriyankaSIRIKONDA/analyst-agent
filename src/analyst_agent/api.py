@@ -1,5 +1,6 @@
-"""FastAPI app: POST /ask (API key, rate limited), GET /health, GET /ready, and the correction
-memory: POST /corrections, GET /corrections, POST /corrections/{id}/approve|reject.
+"""FastAPI app: the web page (GET /), POST /ask (API key, rate limited), GET /health, GET /ready,
+and the correction memory: POST /corrections, GET /corrections,
+POST /corrections/{id}/approve|reject.
 
 Run with:  uvicorn analyst_agent.api:app
 
@@ -12,7 +13,11 @@ and builds the LangGraph agent with the models from models.py.
 
 Settings (environment or .env): DB_PATH, DOCS_PATH, MCP_URL, DATABASE_URL, SQL_DATABASE_URL,
 DOCS_STORE, RAG_DATABASE_URL, EMBED_MODEL, EMBED_DIM, MODEL*, API_KEYS, AUTH_DISABLED,
-RATE_LIMIT_PER_MINUTE, DAILY_QUERY_CAP, LANGFUSE_*, KNOWLEDGE_PATH, ADMIN_USERS.
+RATE_LIMIT_PER_MINUTE, DAILY_QUERY_CAP, LANGFUSE_*, KNOWLEDGE_PATH, ADMIN_USERS, PUBLIC_DEMO,
+DEMO_QUERIES_PER_VISITOR, DEMO_DAILY_CAP, TRUST_PROXY.
+
+With PUBLIC_DEMO=true a visitor without a key can ask a few questions (security.DemoAccess).
+Only switch it on over demo data.
 
 Anyone with a key can propose a correction; only the key names listed in ADMIN_USERS
 (comma-separated) can approve or reject one. Only approved corrections reach the model.
@@ -34,6 +39,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from analyst_agent.agent import AgentAnswer
@@ -43,10 +50,11 @@ from analyst_agent.knowledge import KnowledgeError, KnowledgeStore
 from analyst_agent.mcp_tools import MCPTools
 from analyst_agent.models import ModelConfig
 from analyst_agent.observability import setup_tracing
-from analyst_agent.security import KeyStore, RateLimiter
+from analyst_agent.security import DEMO_PREFIX, DemoAccess, KeyStore, RateLimiter
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
+WEB = Path(__file__).resolve().parent / "web"
 
 log = logging.getLogger("analyst_agent.api")
 if not log.handlers:
@@ -65,6 +73,22 @@ PUBLIC_ERRORS = {
     "max_steps": "I could not finish within the step limit. Try a simpler question.",
 }
 
+# Shown as buttons on the web page, over the demo shop.
+EXAMPLES = [
+    "Which 5 products generated the most revenue?",
+    "How many orders were placed in each month of 2024?",
+    "How many VIP customers do we have?",
+    "How long do customers have to return a product?",
+    "Quel est le chiffre d'affaires par année ?",
+]
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "connect-src 'self'; img-src 'self'; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
 
 # ------------------------------------------------------------------ runtime
 
@@ -80,6 +104,8 @@ class Runtime:
     info: dict = field(default_factory=dict)  # shown by /ready, no secrets
     knowledge: KnowledgeStore | None = None
     admins: set[str] = field(default_factory=set)  # key names that may approve corrections
+    demo: DemoAccess | None = None  # visitors without a key, on a public demo
+    examples: list[str] = field(default_factory=list)  # buttons on the web page
 
     def is_admin(self, user: str) -> bool:
         # With AUTH_DISABLED (local development) the single local user is the admin.
@@ -95,6 +121,7 @@ async def open_runtime():
     """Build the Runtime from the environment. Used as the app's lifespan."""
     async with AsyncExitStack() as stack:
         db_path = ROOT / os.getenv("DB_PATH", "data/demo.db")
+        uses_demo_data = db_path == ROOT / "data" / "demo.db"
         docs_env = os.getenv("DOCS_PATH", "data/docs")
         docs_path = ROOT / docs_env if docs_env else None
         mcp_url = os.getenv("MCP_URL")
@@ -122,6 +149,8 @@ async def open_runtime():
             admins=parse_admins(os.getenv("ADMIN_USERS")),
             keys=KeyStore.from_env(),
             limiter=RateLimiter.from_env(),
+            demo=DemoAccess.from_env(),
+            examples=EXAMPLES if uses_demo_data else [],
             callbacks=callbacks,
             info={
                 "checkpointer": kind,
@@ -157,6 +186,10 @@ class AskResponse(BaseModel):
     corrections_used: list[int] = Field(default_factory=list)
     # numbers in the answer that are not in the data it was written from: treat with care
     unsupported_numbers: list[str] = Field(default_factory=list)
+    # the data behind the answer, as shown to the model (at most 50 rows)
+    columns: list[str] = Field(default_factory=list)
+    rows: list[list] = Field(default_factory=list)
+    truncated: bool = False
 
 
 class CorrectionRequest(BaseModel):
@@ -189,6 +222,8 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
         start = time.perf_counter()
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
+        if not request.url.path.startswith(("/docs", "/redoc")):  # Swagger loads from a CDN
+            response.headers.update(SECURITY_HEADERS)
         log.info(json.dumps({
             "event": "request",
             "request_id": request_id,
@@ -210,12 +245,21 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
         authorization: str | None = Header(default=None),
     ) -> str:
         runtime = runtime_of(request)
-        if not runtime.keys.configured:
+        if not runtime.keys.configured and runtime.demo is None:
             raise HTTPException(503, "No API keys are configured on this server.")
         key = x_api_key
         if not key and authorization and authorization.lower().startswith("bearer "):
             key = authorization[7:].strip()
         user = runtime.keys.identify(key)
+        if user is None and not key and runtime.demo is not None:
+            peer = request.client.host if request.client else None
+            visitor = runtime.demo.visitor(peer, request.headers.get("x-forwarded-for"))
+            request.state.user = visitor
+            wait = runtime.demo.check(visitor)
+            if wait is not None:
+                raise HTTPException(429, "The demo's question limit is reached.",
+                                    headers={"Retry-After": str(wait)})
+            return visitor
         if user is None:
             raise HTTPException(401, "Missing or invalid API key.",
                                 headers={"WWW-Authenticate": "Bearer"})
@@ -224,6 +268,28 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
         if wait is not None:
             raise HTTPException(429, "Rate limit reached.", headers={"Retry-After": str(wait)})
         return user
+
+    def member(user: str = Depends(authenticate)) -> str:
+        """A caller with a key. Demo visitors can only ask questions."""
+        if user.startswith(DEMO_PREFIX):
+            raise HTTPException(403, "This needs an API key.")
+        return user
+
+    app.mount("/static", StaticFiles(directory=WEB), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def page() -> FileResponse:
+        return FileResponse(WEB / "index.html")
+
+    @app.get("/meta")
+    def meta(request: Request) -> dict:
+        """What the web page needs to know before the first question."""
+        runtime = runtime_of(request)
+        return {
+            "public_demo": runtime.demo is not None,
+            "needs_key": not runtime.keys.disabled and runtime.demo is None,
+            "examples": runtime.examples,
+        }
 
     @app.get("/health")
     def health() -> dict:
@@ -273,6 +339,9 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             cost_usd=result.cost_usd,
             corrections_used=result.knowledge_used,
             unsupported_numbers=result.unsupported_numbers,
+            columns=result.columns,
+            rows=result.rows,
+            truncated=result.truncated,
         )
 
     def knowledge_of(request: Request) -> KnowledgeStore:
@@ -287,7 +356,7 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
 
     @app.post("/corrections", status_code=201)
     def propose_correction(
-        body: CorrectionRequest, request: Request, user: str = Depends(authenticate)
+        body: CorrectionRequest, request: Request, user: str = Depends(member)
     ) -> dict:
         """Propose a verified query or a rule. It stays pending until an admin approves it."""
         store = knowledge_of(request)
@@ -303,13 +372,13 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
     def list_corrections(
         request: Request,
         status: str | None = Query(default=None, pattern=r"^(pending|approved|rejected)$"),
-        user: str = Depends(authenticate),
+        user: str = Depends(member),
     ) -> list[dict]:
         return [item.to_dict() for item in knowledge_of(request).list(status)]
 
     @app.post("/corrections/{item_id}/approve")
     async def approve_correction(
-        item_id: int, request: Request, user: str = Depends(authenticate)
+        item_id: int, request: Request, user: str = Depends(member)
     ) -> dict:
         """Admin only. A query's SQL must still run against the database (planned, no rows)."""
         store = knowledge_of(request)
@@ -332,7 +401,7 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
 
     @app.post("/corrections/{item_id}/reject")
     def reject_correction(
-        item_id: int, request: Request, user: str = Depends(authenticate)
+        item_id: int, request: Request, user: str = Depends(member)
     ) -> dict:
         """Admin only. Rejecting an approved correction withdraws it from the model."""
         store = knowledge_of(request)
