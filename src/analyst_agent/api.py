@@ -46,6 +46,7 @@ import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 
@@ -133,6 +134,7 @@ class Runtime:
     policy: Policy = field(default_factory=Policy)
     store: AppStore = field(default_factory=AppStore)  # audit log and approvals
     tokens: JWTVerifier | None = None
+    monthly_cost_cap: float | None = None  # USD for the whole install; None: no cap
 
     @property
     def signs_in(self) -> bool:
@@ -180,6 +182,7 @@ async def open_runtime():
             policy=policy,
             store=store,
             tokens=JWTVerifier.from_env(),
+            monthly_cost_cap=float(os.getenv("MONTHLY_COST_CAP") or 0) or None,
             keys=keys,
             limiter=RateLimiter.from_env(),
             demo=DemoAccess.from_env(),
@@ -433,6 +436,9 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
     @app.post("/ask", response_model=AskResponse, responses={202: {"model": ApprovalNeeded}})
     async def ask(body: AskRequest, request: Request, who: Identity = Depends(authenticate)):
         runtime = runtime_of(request)
+        cap = runtime.monthly_cost_cap
+        if cap is not None and await run_in_threadpool(runtime.store.month_cost) >= cap:
+            raise HTTPException(429, "This month's budget for the assistant is used up.")
         # Threads are private to their user: the stored id is prefixed with the user's name.
         public_thread = body.thread_id or uuid.uuid4().hex
         thread = f"{who.user}:{public_thread}"
@@ -442,6 +448,7 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
         result = await runtime.agent.arun(
             body.question, thread_id=thread, callbacks=runtime.callbacks, role=who.role
         )
+        await run_in_threadpool(runtime.store.add_usage, who.user, result.cost_usd)
         if result.status == "needs_approval":
             item = await run_in_threadpool(
                 runtime.store.request_approval, requester=who.user, role=who.role,
@@ -501,14 +508,19 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             raise HTTPException(409, "This request is already decided.")
         await record(request, who, "review", "approved" if approved else "rejected",
                      approval_id=item_id, requester=item["requester"], sql=item["sql"])
+        thread = f"{item['requester']}:{item['thread']}"
+        before = await runtime.agent.last_result(thread)
         try:
             result = await runtime.agent.resume(
-                f"{item['requester']}:{item['thread']}", approved=approved, reviewer=who.user,
+                thread, approved=approved, reviewer=who.user,
                 callbacks=runtime.callbacks,
             )
         except LookupError:
             await run_in_threadpool(runtime.store.expire, item_id)
             raise HTTPException(409, "The waiting query is gone. Ask the question again.") from None
+        # The question is already counted: add what the second half of the run cost.
+        extra = (result.cost_usd or 0.0) - ((before.cost_usd if before else None) or 0.0)
+        await run_in_threadpool(runtime.store.add_usage, item["requester"], max(extra, 0.0), 0)
         requester = Identity(item["requester"], item["role"])
         await record_answer(request, requester, "resume", result, approval_id=item_id)
         # The reviewer learns that it ran, not what it returned: that belongs to the requester.
@@ -535,6 +547,27 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
         if not role_of(request, who).admin:
             raise HTTPException(403, "Only an admin can read the audit log.")
         return runtime_of(request).store.audit_entries(limit=limit, before=before)
+
+    @app.get("/usage")
+    def usage(
+        request: Request,
+        month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+        who: Identity = Depends(member),
+    ) -> dict:
+        """Admins only: questions and model cost per user for one month (default: this one)."""
+        if not role_of(request, who).admin:
+            raise HTTPException(403, "Only an admin can read the usage.")
+        runtime = runtime_of(request)
+        users = runtime.store.usage(month)
+        return {
+            "month": month or datetime.now(UTC).strftime("%Y-%m"),
+            "questions": sum(u["questions"] for u in users),
+            "cost_usd": round(sum(u["cost_usd"] for u in users), 6),
+            "unpriced": sum(u["unpriced"] for u in users),  # questions on a model without a price
+            "cap_usd": runtime.monthly_cost_cap,
+            "users": [{k: u[k] for k in ("actor", "questions", "cost_usd", "unpriced")}
+                      for u in users],
+        }
 
     # ---------------------------------------------------------------- corrections
 

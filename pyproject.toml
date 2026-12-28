@@ -1,7 +1,7 @@
 [project]
 name = "analyst-agent"
-version = "0.1.0"
-description = "A tool-calling SQL analyst agent with an evaluation harness"
+version = "1.0.0"
+description = "Ask your business data: a read-only, evaluated SQL and documents agent"
 requires-python = ">=3.11"
 
 [project.scripts]

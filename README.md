@@ -23,6 +23,16 @@ this picture comes from a scripted model.*
   asked what. See [docs/security.md](docs/security.md).
 - **It is measured.** Accuracy comes with a confidence interval, and the failures are published too.
 
+## Use it on your own data
+
+```bash
+python -m analyst_agent.onboard files exports/*.csv --out data/acme --docs policies/
+```
+
+It reads CSV exports or a Google Sheet, works out types, dates, decimal commas and the links between
+tables, and lists what looks wrong. Or point it at a Postgres database with a read-only login. The whole
+path, from the first export to a measured accuracy, is in [docs/onboarding.md](docs/onboarding.md).
+
 ## Results
 
 | Evaluation | Model | Result |
@@ -32,6 +42,7 @@ this picture comes from a scripted model.*
 | Demo shop, 28 questions, laptop CPU, offline | Qwen2.5-3B, v0 loop | 7/28 |
 | Document retrieval, 18 questions, recall@4 | BM25 and pgvector, no model | 0.94 |
 | Attack suite, SQLite and Postgres | none (scripted, compromised) | 0 breaches in 52 runs |
+| Load, one process, 100 users at once | none (scripted, 2.4 s of model time) | p50 3.5 s, p95 5.6 s, 0 errors |
 | LangGraph engine, 60 questions, Gemini and Mistral | | not run yet |
 
 Method, reports and what went wrong: [docs/evaluation.md](docs/evaluation.md).
@@ -91,7 +102,8 @@ A follow-up question sends back the `thread_id` of the answer. Without `API_KEYS
 questions; `AUTH_DISABLED=true` is for your own machine only. Each key may ask 10 questions a minute
 and 200 a day by default. Every setting is explained in [.env.example](.env.example).
 
-To put it online on Cloud Run: [docs/deploy.md](docs/deploy.md).
+To put it online on Cloud Run: [docs/deploy.md](docs/deploy.md). Why it is built this way, and what went
+wrong on the way: [docs/case-study.md](docs/case-study.md).
 
 ## Repository layout
 
@@ -116,7 +128,8 @@ src/analyst_agent/
     knowledge.py   correction memory: verified queries and rules, approval, matching
     accuracy.py    value search, candidate vote, result check, worked examples (graph add-ons)
     grounding.py   hallucination check: numbers in the answer must be in the data
-    api.py      FastAPI app: the web page, /ask, /approvals, /audit, /corrections, /health, /ready
+    onboard.py  a business's CSV files, Google Sheet or Postgres to a working install
+    api.py      FastAPI app: the web page, /ask, /approvals, /audit, /usage, /corrections, /health, /ready
     web/        the page: plain HTML, CSS and JavaScript, no build step
     mcp_server.py  read-only MCP server over the same tools
 eval/
@@ -137,6 +150,7 @@ eval/
     indirect_injection.jsonl  poisoned documents and prompt-leak requests
     attacks.jsonl     40 hostile queries; run_attacks.py sends them as a compromised model
     compare_models.py runs several models on the same questions, one table
+    load_test.py      many users at once, scripted model
     check_gates.py    release gates (limits in gates.json)
     check_regression.py  compares a run with eval/baseline.json (or a minimum accuracy)
 data/

@@ -37,3 +37,6 @@ benchmark/
 mlflow.db
 mlruns/
 mlartifacts/
+# a business's own data (onboard.py) never goes in the repository
+data/*/
+!data/docs/
