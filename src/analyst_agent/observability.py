@@ -6,6 +6,10 @@ for example http://localhost:3000). Then:
 * every graph run becomes a Langfuse trace with one span per node (LangGraph callback), and
 * every model call is logged by LiteLLM with its tokens, cost and latency (``langfuse_otel``).
 
+Personal data is masked in everything that is sent (pii.py): the prompts, the answers and the state
+of each node. LiteLLM's own Langfuse logger is therefore told to leave the messages out, because
+it would send them unmasked; tokens, cost and latency still arrive.
+
 Without the keys nothing is imported or sent anywhere.
 """
 
@@ -13,6 +17,8 @@ from __future__ import annotations
 
 import logging
 import os
+
+from analyst_agent.pii import mask_any
 
 log = logging.getLogger("analyst_agent")
 
@@ -27,10 +33,13 @@ def setup_tracing() -> list:
         return []
     try:
         import litellm
+        from langfuse import Langfuse
         from langfuse.langchain import CallbackHandler
     except ImportError:  # the package is optional at run time
         log.warning("Langfuse keys are set but the langfuse package is not installed.")
         return []
+    Langfuse(mask=lambda *, data, **_: mask_any(data))  # the client CallbackHandler() picks up
+    litellm.turn_off_message_logging = True
     if "langfuse_otel" not in (litellm.callbacks or []):
         litellm.callbacks = [*(litellm.callbacks or []), "langfuse_otel"]
     return [CallbackHandler()]

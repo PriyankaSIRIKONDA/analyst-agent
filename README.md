@@ -18,6 +18,9 @@ this picture comes from a scripted model.*
   A citation the search did not return is dropped.
 - **It flags invented numbers.** Each figure in an answer is looked up in the data it was written
   from. The ones that are not there are shown as a warning.
+- **It keeps to your role.** Tables are open or closed per role, personal data is masked before the
+  model sees it, sensitive queries wait for another person's approval, and an audit log records who
+  asked what. See [docs/security.md](docs/security.md).
 - **It is measured.** Accuracy comes with a confidence interval, and the failures are published too.
 
 ## Results
@@ -37,9 +40,9 @@ Method, reports and what went wrong: [docs/evaluation.md](docs/evaluation.md).
 
 ```
  question ─► router ─► schema ─► documents ─► SQL writer ─► checker ─► run ─► explainer ─► answer
-               │                 (search,      ▲              │         │
-               │                  rewrite      └── repair ◄───┴─────────┘
-               │                  once)            (at most 3)
+               │                 (search,      ▲              │  │      │
+               │                  rewrite      └── repair ◄───┴──┼──────┘
+               │                  once)            (at most 3)   └─ sensitive? a person approves first
                ├─► documents only: answer from the policies, with citations
                └─► off topic: fixed reply
 ```
@@ -54,7 +57,7 @@ different one per step, is a line in `.env`. More in [docs/engine.md](docs/engin
 | Agent | LangGraph, LiteLLM (Gemini, Mistral, Groq, or a local llama.cpp server) |
 | Data and documents | Postgres with pgvector, or SQLite with BM25 |
 | Tools | MCP server and client |
-| API and page | FastAPI, API keys, rate limits, plain JavaScript |
+| API and page | FastAPI, API keys or JWT, roles, rate limits, plain JavaScript |
 | Quality | pytest, ruff, execution accuracy, retrieval and attack gates in GitHub Actions |
 | Operations | Docker, Cloud Run, Langfuse, MLflow |
 
@@ -105,12 +108,15 @@ src/analyst_agent/
     mcp_tools.py   MCP client the graph uses for every database call
     models.py   which LiteLLM model each node uses
     checkpoint.py  Postgres (or memory) checkpointer
-    security.py API keys (hashed) and per-key rate limits
+    security.py API keys (hashed), JWT, per-key rate limits
+    policy.py   roles: tables, personal data, which queries need an approval
+    pii.py      finds and masks personal data
+    store.py    audit log and approval requests, in SQLite or Postgres
     observability.py  Langfuse tracing, on when its keys are set
     knowledge.py   correction memory: verified queries and rules, approval, matching
     accuracy.py    value search, candidate vote, result check, worked examples (graph add-ons)
     grounding.py   hallucination check: numbers in the answer must be in the data
-    api.py      FastAPI app: the web page, /ask, /corrections, /health, /ready
+    api.py      FastAPI app: the web page, /ask, /approvals, /audit, /corrections, /health, /ready
     web/        the page: plain HTML, CSS and JavaScript, no build step
     mcp_server.py  read-only MCP server over the same tools
 eval/

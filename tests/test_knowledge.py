@@ -156,10 +156,10 @@ def client(db, docs_file):
             yield api.Runtime(
                 agent=GraphAgent(good_llms(), tools, checkpointer=InMemorySaver(),
                                  knowledge=store),
-                keys=KeyStore({hash_key(ADMIN): "alice", hash_key(MEMBER): "bob"}),
+                keys=KeyStore({hash_key(ADMIN): "alice", hash_key(MEMBER): "bob"},
+                              roles={"alice": "admin"}),
                 limiter=RateLimiter(per_minute=100, per_day=100),
                 knowledge=store,
-                admins={"alice"},
             )
 
     with TestClient(api.create_app(runtime)) as c:

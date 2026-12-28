@@ -16,9 +16,10 @@ ENV PYTHONPATH=/app/src \
 
 # Never run as root in the container.
 RUN useradd --create-home --uid 10001 app
-# The correction memory is the one file the app writes; /app/state is its volume in compose.
+# What the app writes (corrections, audit log) lives in /app/state, a volume in compose.
 RUN mkdir -p /app/state && chown app /app/state
-ENV KNOWLEDGE_PATH=/app/state/knowledge.db
+ENV KNOWLEDGE_PATH=/app/state/knowledge.db \
+    APP_DB_PATH=/app/state/app.db
 USER app
 
 EXPOSE 8000

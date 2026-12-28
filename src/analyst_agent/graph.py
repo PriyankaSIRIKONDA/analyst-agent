@@ -42,6 +42,14 @@ so a request never hangs and never crashes the API.
 State is checkpointed per ``thread_id`` (Postgres in production, memory in tests), so a
 follow-up question ("and last month?") sees the earlier questions, answers and SQL.
 
+With a ``Policy`` (policy.py) every run has a role. The writer only sees the role's tables, each
+query is checked against the role after the read-only check, rows are masked before a model sees
+them, and a query that needs a human stops at [approval], between the checker and the executor:
+
+    [sql_checker] -> [approval] --approved--> [executor]
+                        |  (LangGraph interrupt: the state waits in the checkpointer)
+                        +--rejected--> END
+
 The graph never touches the database directly: all data access goes through ``MCPTools``.
 """
 
@@ -57,7 +65,7 @@ from typing import Annotated, Any, TypedDict
 
 from langgraph.errors import NodeError, NodeTimeoutError
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, RetryPolicy
+from langgraph.types import Command, RetryPolicy, interrupt
 
 from analyst_agent.accuracy import (
     CANDIDATE_STRATEGIES,
@@ -80,6 +88,8 @@ from analyst_agent.grounding import unsupported_numbers
 from analyst_agent.knowledge import KnowledgeStore, format_for_prompt
 from analyst_agent.llm import LLMResponse
 from analyst_agent.mcp_tools import MCPToolError, MCPTools
+from analyst_agent.pii import mask_text
+from analyst_agent.policy import DEFAULT_ROLE, Catalog, Policy, PolicyError
 from analyst_agent.tools import function_schema, tokenize
 
 # ---------------------------------------------------------------------------- limits
@@ -163,12 +173,18 @@ class GraphState(TypedDict, total=False):
     repairs_used: int
     steps: int
     llm_calls: int
-    status: str  # running | ok | off_topic | sql_error | max_steps | llm_error | tool_error
+    status: str  # running | ok | off_topic | rejected | sql_error | max_steps | llm_error | ...
     answer: str | None
     error: str | None
     tool_calls: list[dict]
     usage: dict
     knowledge_used: list[int]  # ids of the approved corrections the writer saw
+    # policy (policy.py)
+    role: str
+    all_tables: list[str]  # every table, also the ones the role may not read
+    personal: dict[str, list[str]]  # described table -> its personal columns
+    approval_reasons: list[str]  # why the current query waits for a human
+    reviewed: dict  # {"approved", "by"} once a human decided
     # accuracy mode
     table_info: list[dict]  # describe_table outputs of the tables shown to the writer
     values: str  # the matching stored values, formatted for the writer
@@ -178,7 +194,7 @@ class GraphState(TypedDict, total=False):
     fallback: dict | None  # the result a check sent back, kept in case the fix fails
 
 
-def turn_input(question: str) -> dict:
+def turn_input(question: str, role: str = DEFAULT_ROLE) -> dict:
     """The input of one turn. Every per-turn field is reset; only `history` carries over."""
     return {
         "question": question,
@@ -206,6 +222,11 @@ def turn_input(question: str) -> dict:
         "tool_calls": [],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None},
         "knowledge_used": [],
+        "role": role,
+        "all_tables": [],
+        "personal": {},
+        "approval_reasons": [],
+        "reviewed": {},
         "table_info": [],
         "values": "",
         "candidates": [],
@@ -288,6 +309,8 @@ EXPLAINER_PROMPT = (
     "You explain query results to a business owner. Call final_answer with one or two "
     "plain sentences that answer the question using ONLY the values in the rows. "
     "If there are no rows, say that no matching data was found. Do not mention SQL. "
+    "A value such as [hidden] or [email] is personal data that was hidden from you: "
+    "say so if it matters, never guess it. "
     "If a document section below defines a term you use, put its id in citations."
 )
 REWRITE_PROMPT = (
@@ -434,12 +457,13 @@ def build_graph(
     checkpointer=None,
     knowledge: KnowledgeStore | None = None,
     examples: ExampleStore | None = None,
+    policy: Policy | None = None,
 ):
     """Compile the graph. `llms` maps a role (router, sql_writer, explainer) to a client with
     an async ``acomplete``; LiteLLMClient and FakeLLM both qualify. With `knowledge`, the SQL
     writer also sees the approved corrections that match the question; with `examples`, a few
     similar solved questions. A ``checker`` role, if given, reviews results (else the writer's
-    client does)."""
+    client does). With a `policy`, every run is held to the role in its state."""
     limits = limits or GraphLimits()
     many = limits.candidates > 1
 
@@ -450,6 +474,42 @@ def build_graph(
 
     def step(state: GraphState) -> int:
         return state.get("steps", 0) + 1
+
+    def role_of(state: GraphState):
+        return policy.role(state.get("role") or DEFAULT_ROLE)
+
+    def judge(state: GraphState, sql: str):
+        """The policy's verdict on a query, None without a policy. Raises PolicyError."""
+        if policy is None:
+            return None
+        catalog = Catalog(
+            frozenset(t.lower() for t in state.get("all_tables", [])),
+            {t: frozenset(cols) for t, cols in state.get("personal", {}).items()},
+        )
+        return policy.check(sql, state.get("dialect") or "sqlite", role_of(state), catalog)
+
+    def for_model(state: GraphState, result: dict) -> dict:
+        """The result as a model may see it: personal data masked, for every role."""
+        verdict = judge(state, state["sql"])
+        return result if verdict is None else policy.mask_result(result, verdict)
+
+    def for_user(state: GraphState, sql: str, result: dict) -> dict:
+        """The result as the user's role may see it."""
+        if policy is None or role_of(state).see_personal_data:
+            return result
+        return policy.mask_result(result, judge(state, sql))
+
+    async def approval_reasons(state: GraphState, sql: str, calls: list) -> tuple[list, list]:
+        """Why this query needs a human (empty: it does not), and the tool calls so far."""
+        verdict = judge(state, sql)
+        if verdict is None:
+            return [], calls
+        role, cost = role_of(state), None
+        if role.approval_cost is not None and "estimate_sql" in tools.tool_names:
+            found, calls = await call_tool({**state, "tool_calls": calls}, "estimate_sql",
+                                           {"sql": sql})
+            cost = found.get("cost") if found.get("ok") else None
+        return policy.approval_reasons(role, verdict, cost), calls
 
     # --- nodes --------------------------------------------------------------
     async def router(state: GraphState) -> dict:
@@ -474,17 +534,24 @@ def build_graph(
         listed, calls = await call_tool(state, "list_tables", {})
         if not listed.get("ok"):
             raise MCPToolError(listed.get("error", "list_tables failed"))
-        tables = listed["tables"]
-        parts, infos = [], []
+        all_tables = tables = listed["tables"]
+        if policy is not None:
+            tables = [t for t in all_tables if role_of(state).allows_table(t)]
+        parts, infos, personal = [], [], {}
         partial = {**state, "tool_calls": calls}
         for table in rank_tables(state["question"], tables, limits.max_described_tables):
             info, calls = await call_tool(partial, "describe_table", {"table": table})
             partial["tool_calls"] = calls
             if info.get("ok"):
+                if policy is not None:
+                    personal[table.lower()] = sorted(policy.personal_columns(info))
+                    info = policy.mask_table(info)
                 parts.append(format_table(info))
                 infos.append(info)
         return {
             "tables": tables,
+            "all_tables": all_tables,
+            "personal": personal,
             "table_info": infos,
             "dialect": listed.get("dialect") or "sqlite",
             "schema": "\n".join(parts),
@@ -505,6 +572,7 @@ def build_graph(
             (info["table"], col)
             for info in state.get("table_info", [])
             for col in text_columns(info)
+            if col.lower() not in state.get("personal", {}).get(info["table"].lower(), [])
         ][: limits.max_value_columns]
         for table, column in columns if terms else []:
             if time.monotonic() > deadline:
@@ -533,6 +601,10 @@ def build_graph(
     async def retrieve(state: GraphState) -> dict:
         query = state.get("search_query") or state["question"]
         found, calls = await call_tool(state, "search_docs", {"query": query})
+        if policy is not None:
+            found = {**found, "results": [
+                {**h, "text": mask_text(h.get("text", ""))} for h in found.get("results", [])
+            ]}
         new = [
             {"id": str(h.get("id", i)), "text": h["text"], "similarity": h.get("similarity")}
             for i, h in enumerate(found.get("results", []) if found.get("ok") else [])
@@ -668,21 +740,34 @@ def build_graph(
             return update | {"sql_error": "No SQL was returned. Call write_sql with a query."}
         try:
             check_read_only_sql(sql)
-        except SqlRejected as exc:
+            judge(state, sql)
+        except (SqlRejected, PolicyError) as exc:
             return update | {"sql_error": str(exc)}
         output, calls = await call_tool(state, "run_sql", {"sql": dry_run_sql(sql)})
         update["tool_calls"] = calls
         if not output.get("ok"):
             return update | {"sql_error": output.get("error", "The query failed.")}
+        reasons, calls = await approval_reasons(state, sql, calls)
+        # reviewed: a repaired query is a new query, an earlier approval does not cover it
+        update |= {"approval_reasons": reasons, "tool_calls": calls, "reviewed": {}}
         used = tables_in_sql(sql, state.get("tables", []), state.get("tables_used", []))
         return update | {"tables_used": used}
+
+    async def approval(state: GraphState) -> dict:
+        """Stop until a human decides. The query is already in the saved state, so what runs
+        after an approval is exactly what was approved."""
+        decision = interrupt({"sql": state["sql"], "reasons": state["approval_reasons"]})
+        update = {"reviewed": decision, "steps": step(state)}
+        if decision.get("approved") is True:
+            return update
+        return update | {"status": "rejected", "error": "A reviewer rejected the query."}
 
     async def executor(state: GraphState) -> dict:
         output, calls = await call_tool(state, "run_sql", {"sql": state["sql"]})
         update = {"tool_calls": calls, "steps": step(state)}
         if not output.get("ok"):
             return update | {"sql_error": output.get("error", "The query failed.")}
-        return update | {"result": output}
+        return update | {"result": for_user(state, state["sql"], output)}
 
     async def vote_node(state: GraphState) -> dict:
         """Run every candidate (read-only check first) and keep the result most of them share.
@@ -694,7 +779,10 @@ def build_graph(
         for cand in candidates:
             try:
                 check_read_only_sql(cand["sql"])
-            except SqlRejected as exc:
+                reasons, calls = await approval_reasons(state, cand["sql"], calls)
+                if reasons:  # no candidate runs behind the reviewer's back
+                    raise PolicyError("This query would need an approval: " + " ".join(reasons))
+            except (SqlRejected, PolicyError) as exc:
                 outputs.append(None)
                 first_error = first_error or str(exc)
                 continue
@@ -703,6 +791,8 @@ def build_graph(
             outputs.append(output)
             if not output.get("ok"):
                 first_error = first_error or output.get("error", "The query failed.")
+            else:
+                outputs[-1] = for_user(state, cand["sql"], output)
         winner, votes = vote(outputs)
         ran = sum(1 for o in outputs if o and o.get("ok"))
         update = {
@@ -723,7 +813,8 @@ def build_graph(
         result = state.get("result") or {}
         messages = [
             {"role": "system", "content": CHECK_PROMPT},
-            {"role": "user", "content": check_payload(state["question"], state["sql"], result)},
+            {"role": "user", "content": check_payload(
+                state["question"], state["sql"], for_model(state, result))},
         ]
         llm = llms.get("checker") or llms["sql_writer"]
         response = await llm.acomplete(messages, [CHECK_SCHEMA], force(CHECK_SCHEMA))
@@ -743,7 +834,7 @@ def build_graph(
         return update
 
     async def explainer(state: GraphState) -> dict:
-        result = state["result"] or {}
+        result = for_model(state, state["result"] or {})
         all_rows = result.get("rows", [])
         rows = all_rows[: limits.explainer_rows]
         payload = {
@@ -802,11 +893,14 @@ def build_graph(
     def over_budget(state: GraphState) -> bool:
         return state.get("steps", 0) >= limits.max_steps
 
+    def may_search(state: GraphState) -> bool:
+        return tools.has_docs and (policy is None or role_of(state).documents)
+
     def after_router(state: GraphState) -> str:
         if over_budget(state):
             return "step_limit"
         if state["route"] == "docs":
-            return "retrieve" if tools.has_docs else "off_topic"
+            return "retrieve" if may_search(state) else "off_topic"
         return "off_topic" if state["route"] == "off_topic" else "schema"
 
     def after_schema(state: GraphState) -> str:
@@ -814,17 +908,24 @@ def build_graph(
             return "step_limit"
         if limits.value_search:
             return "values"
-        return "retrieve" if tools.has_docs else "sql_writer"
+        return "retrieve" if may_search(state) else "sql_writer"
 
     def after_values(state: GraphState) -> str:
         if over_budget(state):
             return "step_limit"
-        return "retrieve" if tools.has_docs else "sql_writer"
+        return "retrieve" if may_search(state) else "sql_writer"
 
     def after_writer(state: GraphState) -> str:
         if over_budget(state):
             return "step_limit"
         return "vote" if len(state.get("candidates", [])) > 1 else "sql_checker"
+
+    def after_checker(state: GraphState) -> str:
+        chosen = after_sql("executor")(state)
+        return "approval" if chosen == "executor" and state.get("approval_reasons") else chosen
+
+    def after_approval(state: GraphState) -> str:
+        return "executor" if state.get("reviewed", {}).get("approved") is True else END
 
     def needs_check(state: GraphState) -> bool:
         if not limits.result_check or state.get("checks_used", 0) >= limits.max_result_checks:
@@ -907,6 +1008,7 @@ def build_graph(
         builder.add_node(name, fn, timeout=timeout)
     for name, fn in [
         ("off_topic", off_topic),
+        ("approval", approval),  # no timeout: a human takes the time a human takes
         ("repair", repair),
         ("repair_budget_used", repair_budget_used),
         ("step_limit", step_limit),
@@ -933,7 +1035,10 @@ def build_graph(
         "sql_writer", after_writer, ["sql_checker", "vote", "step_limit"]
     )
     targets = ["repair", "repair_budget_used", "step_limit"]
-    builder.add_conditional_edges("sql_checker", after_sql("executor"), ["executor", *targets])
+    builder.add_conditional_edges(
+        "sql_checker", after_checker, ["executor", "approval", *targets]
+    )
+    builder.add_conditional_edges("approval", after_approval, ["executor", END])
     for name in ("executor", "vote"):
         builder.add_conditional_edges(
             name, after_result, ["explainer", "result_check", *targets]
@@ -966,10 +1071,12 @@ class GraphResult(AgentResult):
     columns: list[str] = field(default_factory=list)
     rows: list[list] = field(default_factory=list)
     truncated: bool = False
+    approval_reasons: list[str] = field(default_factory=list)  # set when it waits for a human
+    pending_sql: str = ""  # the query that waits
 
     def to_dict(self) -> dict:
         data = super().to_dict()
-        for name in ("columns", "rows", "truncated"):
+        for name in ("columns", "rows", "truncated", "approval_reasons", "pending_sql"):
             data.pop(name)
         return data
 
@@ -979,18 +1086,17 @@ class GraphAgent:
 
     def __init__(self, llms: dict[str, Any], tools: MCPTools, *, limits: GraphLimits | None = None,
                  checkpointer=None, knowledge: KnowledgeStore | None = None,
-                 examples: ExampleStore | None = None):
+                 examples: ExampleStore | None = None, policy: Policy | None = None):
         self.limits = limits or GraphLimits()
         self.tools = tools
         self.knowledge = knowledge
+        self.policy = policy
         self.graph = build_graph(
             llms, tools, limits=self.limits, checkpointer=checkpointer, knowledge=knowledge,
-            examples=examples,
+            examples=examples, policy=policy,
         )
 
-    async def arun(self, question: str, thread_id: str | None = None,
-                   callbacks: list | None = None) -> GraphResult:
-        thread_id = thread_id or uuid.uuid4().hex
+    def _config(self, thread_id: str, callbacks: list | None = None) -> dict:
         config: dict = {
             "configurable": {"thread_id": thread_id},
             # Backstop under the step budget: LangGraph stops the run outright past this.
@@ -998,8 +1104,46 @@ class GraphAgent:
         }
         if callbacks:
             config["callbacks"] = callbacks
+        return config
+
+    async def arun(self, question: str, thread_id: str | None = None,
+                   callbacks: list | None = None, role: str = DEFAULT_ROLE) -> GraphResult:
+        """Answer one question. A query that needs a human ends with status `needs_approval`;
+        `resume` continues it."""
+        thread_id = thread_id or uuid.uuid4().hex
+        if self.policy is not None:
+            self.policy.role(role)  # an unknown role stops here, before any model call
         start = time.perf_counter()
-        state = await self.graph.ainvoke(turn_input(question), config)
+        state = await self.graph.ainvoke(
+            turn_input(question, role), self._config(thread_id, callbacks)
+        )
+        return self._finish(question, thread_id, state, start)
+
+    async def is_waiting(self, thread_id: str) -> bool:
+        """True while a query of this thread waits for a human."""
+        snapshot = await self.graph.aget_state(self._config(thread_id))
+        return "approval" in snapshot.next
+
+    async def resume(self, thread_id: str, *, approved: bool, reviewer: str,
+                     callbacks: list | None = None) -> GraphResult:
+        """Give the reviewer's decision to a waiting thread and finish its run."""
+        if not await self.is_waiting(thread_id):
+            raise LookupError("No query of this conversation is waiting for an approval.")
+        start = time.perf_counter()
+        state = await self.graph.ainvoke(
+            Command(resume={"approved": approved, "by": reviewer}),
+            self._config(thread_id, callbacks),
+        )
+        return self._finish(state.get("question", ""), thread_id, state, start)
+
+    async def last_result(self, thread_id: str) -> GraphResult | None:
+        """The result of the latest question of a thread, from the checkpointer."""
+        snapshot = await self.graph.aget_state(self._config(thread_id))
+        if not snapshot.values:
+            return None
+        return self.to_result(snapshot.values.get("question", ""), thread_id, snapshot.values, 0.0)
+
+    def _finish(self, question: str, thread_id: str, state: dict, start: float) -> GraphResult:
         if self.knowledge is not None:
             self.knowledge.record_use(state.get("knowledge_used", []))
         return self.to_result(question, thread_id, state, time.perf_counter() - start)
@@ -1007,7 +1151,9 @@ class GraphAgent:
     @staticmethod
     def to_result(question: str, thread_id: str, state: dict, elapsed_s: float) -> GraphResult:
         status = state.get("status") or "no_answer"
-        if status == "running":
+        if status == "running" and state.get("approval_reasons") and not state.get("reviewed"):
+            status = "needs_approval"
+        elif status == "running":
             status = "no_answer"
         answer = None
         if status in ("ok", "off_topic") and state.get("answer"):
@@ -1040,4 +1186,6 @@ class GraphAgent:
             columns=list(data.get("columns", [])),
             rows=list(data.get("rows", [])),
             truncated=bool(data.get("truncated")),
+            approval_reasons=list(state.get("approval_reasons", [])),
+            pending_sql=state.get("sql", "") if status == "needs_approval" else "",
         )

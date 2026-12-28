@@ -145,6 +145,66 @@ function show(question, data) {
   $("answers").prepend(card);
 }
 
+// A query that needs a human: show it, then look for the decision until the answer is there.
+function showWaiting(question, data) {
+  const state = el("p", { class: "answer" }, "Waiting for a reviewer.");
+  const card = el("article", {}, el("h2", {}, question), state,
+    el("p", { class: "warning" }, data.reasons.join(" ")),
+    fold("SQL", el("pre", {}, data.sql), true));
+  $("answers").prepend(card);
+  const look = async () => {
+    const response = await fetch(`/approvals/${data.approval_id}`, { headers: headers() })
+      .catch(() => null);
+    const item = response && response.ok ? await response.json() : { status: "pending" };
+    if (item.status === "approved" && item.result) {
+      card.remove();
+      show(question, item.result);
+    } else if (item.status === "rejected") {
+      state.textContent = "A reviewer rejected this query.";
+    } else if (item.status === "expired") {
+      state.textContent = "This request has expired. Ask the question again.";
+    } else if (card.isConnected) {
+      setTimeout(look, 5000);
+    }
+  };
+  setTimeout(look, 5000);
+}
+
+async function loadReviews() {
+  const who = await fetch("/me", { headers: headers() }).then((r) => (r.ok ? r.json() : null));
+  $("reviews").replaceChildren();
+  if (!who || !who.approve) return;
+  const items = await fetch("/approvals?status=pending", { headers: headers() })
+    .then((r) => (r.ok ? r.json() : []));
+  const cards = [];
+  for (const item of items.filter((i) => i.requester !== who.user)) {
+    const card = el("article", {}, el("h2", {}, `${item.requester} asks for your review`),
+      el("p", { class: "answer" }, item.question),
+      el("p", { class: "warning" }, item.reasons.join(" ")), el("pre", {}, item.sql));
+    const decide = (word, style) => {
+      const button = el("button", { type: "button", class: style }, word);
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        const response = await fetch(`/approvals/${item.id}/${word.toLowerCase()}`,
+          { method: "POST", headers: headers() });
+        if (response.ok) card.remove();
+        else $("notice").textContent = reason(response.status, await response.json().catch(() => null));
+      });
+      return button;
+    };
+    card.append(el("div", { class: "actions" }, decide("Approve", ""), decide("Reject", "quiet")));
+    cards.push(card);
+  }
+  $("reviews").replaceChildren(...cards);
+}
+
+function headers() {
+  const out = { "Content-Type": "application/json" };
+  const key = $("key").value.trim();
+  if (key) out["Authorization"] = `Bearer ${key}`;
+  return out;
+}
+
 function reason(status, body) {
   const detail = body && body.detail;
   if (status === 401) return "This server needs an API key. Enter yours next to the button.";
@@ -154,13 +214,10 @@ function reason(status, body) {
 }
 
 async function ask(question) {
-  const headers = { "Content-Type": "application/json" };
-  const key = $("key").value.trim();
-  if (key) headers["X-API-Key"] = key;
   $("send").disabled = true;
   $("notice").textContent = "Working on it…";
   try {
-    const response = await fetch("/ask", { method: "POST", headers,
+    const response = await fetch("/ask", { method: "POST", headers: headers(),
       body: JSON.stringify(thread ? { question, thread_id: thread } : { question }) });
     const body = await response.json().catch(() => null);
     if (!response.ok) {
@@ -171,7 +228,8 @@ async function ask(question) {
     $("new").hidden = false;
     $("notice").textContent = "";
     $("question").value = "";
-    show(question, body);
+    if (response.status === 202) showWaiting(question, body);
+    else show(question, body);
   } catch {
     $("notice").textContent = "The server did not answer. Check your connection and try again.";
   } finally {
@@ -184,6 +242,7 @@ $("ask").addEventListener("submit", (e) => {
   const question = $("question").value.trim();
   if (question) ask(question);
 });
+$("key").addEventListener("change", loadReviews);
 $("question").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
@@ -199,6 +258,7 @@ $("new").addEventListener("click", () => {
 
 fetch("/meta").then((r) => r.json()).then((meta) => {
   demo = meta.public_demo;
+  if (!demo && !meta.needs_key) loadReviews(); // a local server without keys
   $("key-box").hidden = demo || !meta.needs_key;
   if (demo) $("intro").textContent += " This demo runs on an invented shop: 500 customers, 2,500 orders.";
   for (const text of meta.examples) {
