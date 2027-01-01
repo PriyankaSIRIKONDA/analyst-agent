@@ -54,7 +54,8 @@ python -m analyst_agent.security new-key alice analyst
 uvicorn analyst_agent.api:app
 ```
 
-Roles, table permissions and approvals are in [security.md](security.md). In Docker, mount the folder
+Roles, table permissions and approvals are in [security.md](security.md), and so are limits to some rows
+(on Postgres) and the minimum group size. In Docker, mount the folder
 instead of building it into the image:
 
 ```bash
@@ -80,6 +81,8 @@ questions that were not corrected.
 
 ## 5. Run it
 
+- `GET /quality`, or the page with an admin key, shows how many answers had a problem
+  ([success-metric.md](success-metric.md)). Read the failures every week at first.
 - `GET /usage` shows questions and cost per user. `MONTHLY_COST_CAP` puts a ceiling on the month.
 - `python -m analyst_agent.store verify` checks the audit log.
 - To refresh from new exports, run step 1 again with `--replace` and restart.

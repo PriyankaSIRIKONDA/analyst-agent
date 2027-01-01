@@ -1,6 +1,8 @@
 # Evaluation
 
 How accuracy, retrieval, safety and cost are measured, every result so far, and how to run it yourself.
+To get the main result again, follow [reproduce.md](reproduce.md). Whether answers help real users is
+a different question: [success-metric.md](success-metric.md).
 
 ## Release gates
 
@@ -10,6 +12,8 @@ Every push runs these without an API key; any of them can fail the build:
 |---|---|
 | Oracle eval, both engines, SQLite and Postgres | the pipeline and all 60 gold queries work, and the two dialects agree |
 | `eval/run_attacks.py`, SQLite and Postgres | a fully compromised model cannot write, escape or read outside the shop schema |
+| `eval/run_row_access.py` | a person limited to some rows gets the same answers as on a database that holds nothing else |
+| `eval/run_success.py` | the success labels match a person's on the scripted conversations |
 | `eval/run_rag_eval.py` | retrieval recall@4 stays at or above its bar |
 | pytest + ruff | everything else, including tests that the gates do fail when they should |
 
@@ -424,8 +428,9 @@ CI runs a short version on every push and fails on any error.
   The forced last step makes the agent always answer, but it is not measured on BIRD yet.
 - The demo runs above cover the first 20 questions. The set has 60 now; the graph has not been run on
   it with a real model yet.
+- No real user has been measured. The success metric exists, its labels are not validated yet.
 - The demo database is small and synthetic.
-- The MCP server's HTTP transport has no authentication, so it is for local use only (the API starts
-  its own server over stdio).
+- The MCP server's HTTP transport has no sign-in: every client gets the server's own role, so it is
+  for local use only (the API starts its own server over stdio).
 - The rate limiter counts in memory, so it holds per API instance; with several instances it moves to
   Postgres or Redis.

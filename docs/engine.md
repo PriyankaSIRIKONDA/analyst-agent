@@ -191,7 +191,11 @@ so another AI client (Claude Code, Cursor, any MCP client) can explore the datab
 
 It exposes `list_tables`, `describe_table`, `run_sql` and, when a docs file is given,
 `search_docs`. It does not run the LLM agent: the calling client does the reasoning. Every call
-goes through the same `ToolBox` as the agent, so all the guardrails above apply unchanged. Every
+goes through the same `ToolBox` as the agent, so all the guardrails above apply unchanged. It also
+goes through the role policy: a client gets the role of `--role` or `MCP_ROLE` (`analyst` by default, so
+personal columns come out as `[hidden]`), and a query that needs an approval is refused. The API uses
+the same server for everybody. It sends each call with a token, valid for 60 seconds, that says which
+role and rows apply. With `MCP_URL`, both sides need the same `MCP_CALLER_KEY`. Every
 tool is annotated `readOnlyHint` and not destructive. A rejected or failing query comes back as an
 MCP error result that still carries the message, so the client can fix its SQL. The HTTP transport
 listens on 127.0.0.1 only and has no authentication, so do not expose it on a network.
