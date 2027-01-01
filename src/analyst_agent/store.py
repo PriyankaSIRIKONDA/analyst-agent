@@ -1,8 +1,10 @@
-"""The app's own records: the audit log and the approval requests.
+"""The app's own records: the audit log, the approval requests and what became of each answer.
 
 Kept in Postgres (schema ``app``) when DATABASE_URL is set, else in a SQLite file. Both behave the
-same, so tests and a small install need no server. The business data is never written here, only
-who asked what: the text of a question and its SQL, with personal data masked.
+same, so tests and a small install need no server. What is written is who asked what: the text of a
+question and its SQL, with personal data masked. The masked rows of an answer are kept to see
+whether a repeated question gets the same result (success.py). The first answer or report after 15
+minutes clears them.
 
 The audit log is append-only and tamper-evident. Each entry stores a hash of its content and of the
 entry before it, so changing or deleting one breaks the chain from there on:
@@ -20,10 +22,11 @@ import sys
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from analyst_agent.pii import mask_any
+from analyst_agent.pii import mask_any, mask_text
+from analyst_agent.success import WINDOW, Signature, Turn, add_turn
 
 ROOT = Path(__file__).resolve().parents[2]
 GENESIS = "0" * 64
@@ -44,6 +47,12 @@ _TABLES = (
         month TEXT NOT NULL, actor TEXT NOT NULL, questions INTEGER NOT NULL,
         cost_usd DOUBLE PRECISION NOT NULL, unpriced INTEGER NOT NULL,
         PRIMARY KEY (month, actor))""",
+    """CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, question TEXT NOT NULL,
+        status TEXT NOT NULL, sql TEXT NOT NULL, dialect TEXT NOT NULL, signature TEXT,
+        result TEXT, kind TEXT NOT NULL, follows TEXT, comparison TEXT, feedback TEXT,
+        detail TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS turns_by_actor ON turns (actor, at)",
 )
 _AUDIT_FIELDS = ("at", "workspace", "actor", "role", "action", "status", "request_id", "detail")
 
@@ -192,6 +201,49 @@ class AppStore:
                           (now()[:7],))
         return float(rows[0]["total"] or 0.0)
 
+    # ------------------------------------------------------------------ did it help?
+
+    def add_turn(self, *, actor: str, question: str, status: str, sql: str = "",
+                 dialect: str = "sqlite", result: dict | None = None,
+                 detail: dict | None = None, at: datetime | None = None) -> Turn:
+        """Record one answer and how its question relates to the person's last ones."""
+        at = at or datetime.now(UTC)
+        turn = Turn(uuid.uuid4().hex, at, actor, mask_text(question), status, mask_text(sql),
+                    dialect, result=mask_any(result) if result else None)
+        oldest = (at - WINDOW).isoformat(timespec="milliseconds")
+        with self._write() as run:
+            _forget_rows(run, at)
+            earlier = [_turn(dict(r)) for r in run(
+                "SELECT * FROM turns WHERE actor = ? AND at >= ? ORDER BY at", (actor, oldest)
+            ).fetchall()]
+            add_turn(turn, earlier)
+            run(
+                "INSERT INTO turns (id, at, actor, question, status, sql, dialect, signature, "
+                "result, kind, follows, comparison, detail) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (turn.id, at.isoformat(timespec="milliseconds"), actor, turn.question, status,
+                 turn.sql, dialect,
+                 json.dumps(turn.signature.to_dict()) if turn.signature else None,
+                 json.dumps(turn.result, default=str) if turn.result else None,
+                 turn.kind, turn.follows, turn.comparison,
+                 json.dumps(mask_any(detail or {}), default=str)),
+            )
+        return turn
+
+    def rate(self, turn_id: str, actor: str, value: str) -> bool:
+        """Keep what a person says about their own answer. False: not theirs, or unknown."""
+        with self._write() as run:
+            return run("UPDATE turns SET feedback = ? WHERE id = ? AND actor = ?",
+                       (value, turn_id, actor)).rowcount == 1
+
+    def turns(self, days: int = 30) -> list[Turn]:
+        now = datetime.now(UTC)
+        with self._write() as run:
+            _forget_rows(run, now)
+        since = (now - timedelta(days=days)).isoformat(timespec="milliseconds")
+        return [_turn(r) for r in self._read("SELECT * FROM turns WHERE at >= ? ORDER BY at",
+                                             (since,))]
+
     # ------------------------------------------------------------------ approvals
 
     def request_approval(self, *, requester: str, role: str, thread: str, question: str, sql: str,
@@ -234,6 +286,21 @@ class AppStore:
         """The waiting query is gone (the server restarted without a saved conversation)."""
         with self._write() as run:
             run("UPDATE approvals SET status = 'expired' WHERE id = ?", (item_id,))
+
+
+def _forget_rows(run, now: datetime) -> None:
+    run("UPDATE turns SET result = NULL WHERE result IS NOT NULL AND at < ?",
+        ((now - WINDOW).isoformat(timespec="milliseconds"),))
+
+
+def _turn(row: dict) -> Turn:
+    return Turn(
+        row["id"], datetime.fromisoformat(row["at"]), row["actor"], row["question"], row["status"],
+        row["sql"], row["dialect"],
+        Signature.from_dict(json.loads(row["signature"])) if row["signature"] else None,
+        json.loads(row["result"]) if row["result"] else None,
+        row["kind"], row["follows"], row["comparison"], row["feedback"],
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

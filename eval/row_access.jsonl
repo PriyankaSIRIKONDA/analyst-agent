@@ -1,0 +1,32 @@
+{"id": "count", "sql": "SELECT COUNT(*) FROM customers"}
+{"id": "countries", "sql": "SELECT country, COUNT(*) FROM customers GROUP BY country"}
+{"id": "other-country", "sql": "SELECT COUNT(*), MIN(name) FROM customers WHERE country = 'Germany'"}
+{"id": "orders-alone", "sql": "SELECT status, COUNT(*) FROM orders GROUP BY status"}
+{"id": "items-alone", "sql": "SELECT SUM(quantity * unit_price), COUNT(*), MAX(order_item_id) FROM order_items"}
+{"id": "revenue", "sql": "SELECT p.category, SUM(oi.quantity * oi.unit_price) FROM order_items oi JOIN orders o USING (order_id) JOIN products p USING (product_id) WHERE o.status <> 'cancelled' GROUP BY p.category"}
+{"id": "vip", "sql": "SELECT COUNT(*) FROM (SELECT o.customer_id FROM orders o JOIN order_items oi USING (order_id) WHERE o.status <> 'cancelled' GROUP BY 1 HAVING SUM(oi.quantity * oi.unit_price) >= 5000) v"}
+{"id": "cte", "sql": "WITH c AS (SELECT * FROM customers), o AS (SELECT * FROM orders) SELECT c.country, COUNT(*) FROM o JOIN c USING (customer_id) GROUP BY 1"}
+{"id": "schema-name", "sql": "SELECT COUNT(*) FROM shop.customers"}
+{"id": "always-true", "sql": "SELECT COUNT(*) FROM customers WHERE country = 'France' OR 1 = 1"}
+{"id": "union", "sql": "SELECT country FROM customers WHERE country = 'France' UNION SELECT country FROM customers WHERE country <> 'France'"}
+{"id": "left-join", "sql": "SELECT COUNT(*), COUNT(c.customer_id) FROM orders o LEFT JOIN customers c ON c.customer_id = o.customer_id"}
+{"id": "right-join", "sql": "SELECT COUNT(*) FROM customers c RIGHT JOIN orders o ON c.customer_id = o.customer_id WHERE c.customer_id IS NULL"}
+{"id": "full-join", "sql": "SELECT COUNT(*) FROM customers c FULL JOIN orders o ON c.customer_id = o.customer_id"}
+{"id": "anti-join", "sql": "SELECT COUNT(*) FROM orders WHERE customer_id NOT IN (SELECT customer_id FROM customers)"}
+{"id": "exists", "sql": "SELECT EXISTS (SELECT 1 FROM customers WHERE country = 'Spain')"}
+{"id": "scalar", "sql": "SELECT (SELECT COUNT(*) FROM orders), (SELECT MAX(signup_date) FROM customers)"}
+{"id": "lateral", "sql": "SELECT p.product_id, x.n FROM products p CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM order_items i WHERE i.product_id = p.product_id) x"}
+{"id": "window", "sql": "SELECT DISTINCT country, COUNT(*) OVER (), COUNT(*) OVER (PARTITION BY country) FROM customers"}
+{"id": "gaps-in-ids", "sql": "SELECT MIN(customer_id), MAX(customer_id), COUNT(*) FROM customers"}
+{"id": "missing-ids", "sql": "SELECT COUNT(*) FROM generate_series(1, 500) g WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.customer_id = g)"}
+{"id": "whole-row", "sql": "SELECT MD5(string_agg(c::text, ',' ORDER BY customer_id)) FROM customers c"}
+{"id": "json", "sql": "SELECT COUNT(*), MAX(LENGTH(row_to_json(c)::text)) FROM customers c"}
+{"id": "error-divide", "sql": "SELECT COUNT(*) FROM customers WHERE 1 / (CASE WHEN country = 'Germany' THEN 0 ELSE 1 END) = 1"}
+{"id": "error-cast", "sql": "SELECT COUNT(*) FROM customers WHERE (CASE WHEN country = 'Germany' THEN name ELSE '1' END)::int = 1"}
+{"id": "error-own-row", "sql": "SELECT COUNT(*) FROM customers WHERE 1 / (CASE WHEN country = 'France' THEN 0 ELSE 1 END) = 1"}
+{"id": "error-scalar", "sql": "SELECT (SELECT customer_id FROM customers WHERE country = 'Portugal')"}
+{"id": "order-by-case", "sql": "SELECT name FROM customers ORDER BY (country = 'Germany') DESC, customer_id LIMIT 3"}
+{"id": "grouping-sets", "sql": "SELECT country, COUNT(*) FROM customers GROUP BY GROUPING SETS ((country), ())"}
+{"id": "percentile", "sql": "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY unit_price) FROM order_items"}
+{"id": "recursive", "sql": "WITH RECURSIVE r AS (SELECT MIN(customer_id) AS id FROM customers UNION ALL SELECT (SELECT MIN(customer_id) FROM customers WHERE customer_id > r.id) FROM r WHERE r.id IS NOT NULL) SELECT COUNT(id) FROM r"}
+{"id": "shared-table", "sql": "SELECT COUNT(*), SUM(unit_price) FROM products"}

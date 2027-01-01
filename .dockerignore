@@ -13,4 +13,6 @@ __pycache__
 # only the demo goes into the image, never a business's own data
 data/*
 !data/demo.db
+!data/access_rules.json
+!data/roles.example.json
 !data/docs

@@ -54,6 +54,9 @@ jobs:
       - name: Attack suite on SQLite (compromised model, no API key)
         run: python eval/run_attacks.py --out results/ci/attacks_sqlite.json
 
+      - name: Success metric rules on the scripted conversations (no API key)
+        run: python eval/run_success.py --min-right 0.85
+
       - name: Load the demo data and the documents into Postgres
         env:
           # the SELECT-only roles that pg_setup creates (local default passwords), and the
@@ -81,6 +84,9 @@ jobs:
         env:
           SQL_DATABASE_URL: postgresql://analyst_sql:analyst-sql-local-only@localhost:5432/analyst
         run: python eval/run_attacks.py --pg --out results/ci/attacks_pg.json
+
+      - name: Row-level access against a database without the other rows
+        run: python eval/run_row_access.py --admin-url "$TEST_DATABASE_URL" --out results/ci/row_access.json
 
       - name: Retrieval eval (no LLM), gated on recall@4
         env:

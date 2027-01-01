@@ -21,6 +21,9 @@ from pathlib import Path
 
 DEFAULT_ROW_LIMIT = 200
 DEFAULT_TIMEOUT_S = 5.0
+# SQLite has no row-level security, and a filter added by this program would only be as good as its
+# reading of the SQL. So a limited role gets nothing here instead of a promise.
+NO_ROW_ACCESS = "Row-level access needs Postgres: this database cannot limit rows."
 
 # Authorizer action codes that a read-only query is allowed to trigger.
 # Some Python versions do not export SQLITE_RECURSIVE, so we fall back to its value (33).
@@ -85,12 +88,15 @@ class Database:
         sql: str,
         limit: int = DEFAULT_ROW_LIMIT,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        scope: dict | None = None,
     ) -> dict:
         """Run one read-only query.
 
         Success: {"ok": True, "columns": [...], "rows": [[...], ...], "truncated": bool}
         Failure: {"ok": False, "error": "message"}
         """
+        if scope:
+            return {"ok": False, "error": NO_ROW_ACCESS}
         try:
             cleaned = check_read_only_sql(sql)
         except SqlRejected as exc:
@@ -135,11 +141,13 @@ class Database:
             conn.close()
         return [r[0] for r in rows]
 
-    def describe_table(self, table: str) -> dict:
+    def describe_table(self, table: str, scope: dict | None = None) -> dict:
         """Columns, primary key, foreign keys and 3 sample rows of one table.
 
         Returns {"ok": False, "error": ...} if the table does not exist.
         """
+        if scope:
+            return {"ok": False, "error": NO_ROW_ACCESS}
         if table not in self.list_tables():  # also blocks injection through the name
             return {"ok": False, "error": f"Unknown table: {table!r}"}
 

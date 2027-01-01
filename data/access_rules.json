@@ -1,0 +1,16 @@
+{
+  "rows": {
+    "country": {
+      "customers": "country",
+      "orders": "customer_id -> customers",
+      "order_items": "order_id -> orders"
+    }
+  },
+  "shared": ["products"],
+  "people": {
+    "customers": "customer_id",
+    "orders": "customer_id",
+    "order_items": "order_id -> orders"
+  },
+  "identifiers": ["customer_id", "order_id", "order_item_id"]
+}

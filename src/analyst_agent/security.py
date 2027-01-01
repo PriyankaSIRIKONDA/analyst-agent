@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 
 import jwt
 
+from analyst_agent.access import AccessError, Scope, make_scope
 from analyst_agent.policy import DEFAULT_ROLE
 
 KEY_PREFIX = "aa_"
@@ -55,6 +56,7 @@ class Identity:
 
     user: str
     role: str = DEFAULT_ROLE
+    rows: Scope = field(default_factory=dict)  # narrower than the role's, from a token
 
 
 class AuthError(ValueError):
@@ -130,7 +132,9 @@ class JWTVerifier:
     secret of at least 32 characters, HS256). The accepted algorithms follow from that choice and
     never from the token, which is what stops the classic "alg" tricks. JWT_ISSUER and JWT_AUDIENCE
     are checked when set. The user is the `sub` claim; the role is read from JWT_ROLE_CLAIM
-    (default `analyst_role`), and a token without it gets the default role.
+    (default `analyst_role`), and a token without it gets the default role. JWT_ROWS_CLAIM
+    (default `analyst_rows`) may hold the rows of this person, ``{"country": ["France"]}``: it can
+    narrow what the role allows, never widen it.
     """
 
     secret: str | None = None
@@ -138,6 +142,7 @@ class JWTVerifier:
     issuer: str | None = None
     audience: str | None = None
     role_claim: str = "analyst_role"
+    rows_claim: str = "analyst_rows"
     _jwks: jwt.PyJWKClient | None = None
 
     def __post_init__(self):
@@ -157,7 +162,8 @@ class JWTVerifier:
             return None
         return cls(secret or None, url or None, os.getenv("JWT_ISSUER") or None,
                    os.getenv("JWT_AUDIENCE") or None,
-                   os.getenv("JWT_ROLE_CLAIM") or "analyst_role")
+                   os.getenv("JWT_ROLE_CLAIM") or "analyst_role",
+                   os.getenv("JWT_ROWS_CLAIM") or "analyst_rows")
 
     @staticmethod
     def looks_like_token(value: str) -> bool:
@@ -178,8 +184,13 @@ class JWTVerifier:
             raise AuthError("The token has expired.") from None
         except jwt.PyJWTError:
             raise AuthError("Invalid token.") from None
+        try:  # a claim that is there but unreadable must not turn into "every row"
+            rows = make_scope(claims.get(self.rows_claim, {}))
+        except AccessError as exc:
+            raise AuthError(f"Invalid {self.rows_claim} claim: {exc}") from None
         # The prefix keeps a token user apart from an API key with the same name.
-        return Identity(f"jwt-{claims['sub']}", str(claims.get(self.role_claim) or DEFAULT_ROLE))
+        return Identity(f"jwt-{claims['sub']}", str(claims.get(self.role_claim) or DEFAULT_ROLE),
+                        rows)
 
 
 @dataclass

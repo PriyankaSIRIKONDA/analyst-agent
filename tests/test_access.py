@@ -226,7 +226,8 @@ def test_token_gives_user_and_role(people):
 
         assert me(token(analyst_role="admin")).json()["role"] == "admin"
         assert me(token()).json() == {"user": "jwt-u1", "role": "analyst", "approve": False,
-                                      "admin": False, "see_personal_data": False}
+                                      "admin": False, "see_personal_data": False,
+                                      "rows": {}, "min_group_size": 0}
         assert me(token(analyst_role="root")).status_code == 403
         assert me(token(exp=time.time() - 90)).status_code == 401
         assert me("ann").json()["user"] == "ann"  # keys still work

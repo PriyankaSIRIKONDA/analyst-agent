@@ -1,7 +1,7 @@
 """Read-only Postgres access for model-written SQL, with the same contract as db.Database.
 
 The SQL that runs here is written by a language model, so no single check is trusted on its
-own. Five layers stand between a query and the data:
+own. Six layers stand between a query and the data:
 
 1. Parse check (sqlglot, Postgres dialect): exactly one statement, and it must be a query
    (SELECT / WITH / UNION ...). Anything that writes, locks (FOR UPDATE), creates a table
@@ -12,6 +12,9 @@ own. Five layers stand between a query and the data:
 4. ``statement_timeout``, ``lock_timeout`` and a row cap stop runaway queries.
 5. ``search_path`` is pinned to the data schema for the transaction, so an unqualified name
    can only mean a table there.
+6. Row-level security on the tables that have rules (access.py). Each transaction carries the
+   signed scope of the person who asks. The model's SQL is sent as one prepared statement, so it
+   cannot bring a second one along that changes the scope.
 
 ``run_sql`` never raises for bad SQL: it returns ``{"ok": False, "error": ...}`` so the agent
 can show the error to the model and let it repair the query.
@@ -30,6 +33,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+from analyst_agent.access import SETTING, Scope, scope_key, sign_scope
 from analyst_agent.db import DEFAULT_ROW_LIMIT, DEFAULT_TIMEOUT_S, SqlRejected
 
 DEFAULT_SCHEMA = "shop"
@@ -131,6 +135,7 @@ class PostgresDatabase:
     """A Postgres schema that can only be read. Connect with a SELECT-only role."""
 
     dialect = "postgres"
+    shared_tables: frozenset[str] = frozenset()  # set from the access rules by the MCP server
 
     def __init__(
         self,
@@ -139,6 +144,7 @@ class PostgresDatabase:
         *,
         pool_size: int = 4,
         connect_timeout_s: float = 10.0,
+        row_key: str | None = None,
     ):
         from psycopg_pool import ConnectionPool
 
@@ -146,6 +152,7 @@ class PostgresDatabase:
             raise ValueError("PostgresDatabase needs a postgresql:// URL.")
         self.url = url
         self.schema = schema
+        self._row_key = row_key or scope_key()
         self.pool = ConnectionPool(
             conninfo=url,
             min_size=1,
@@ -163,7 +170,7 @@ class PostgresDatabase:
         return f"PostgresDatabase(schema={self.schema!r})"
 
     # ------------------------------------------------------------------ core
-    def _read_only(self, conn, timeout_s: float) -> None:
+    def _read_only(self, conn, timeout_s: float, scope: Scope) -> None:
         from psycopg import sql
 
         conn.execute("SET TRANSACTION READ ONLY")
@@ -171,8 +178,11 @@ class PostgresDatabase:
         conn.execute("SET LOCAL lock_timeout = 1000")
         conn.execute("SET LOCAL idle_in_transaction_session_timeout = 30000")
         conn.execute(sql.SQL("SET LOCAL search_path = {}").format(sql.Identifier(self.schema)))
+        conn.execute(sql.SQL("SET LOCAL {} = {}").format(
+            sql.Identifier(*SETTING.split(".")), sql.Literal(sign_scope(scope, self._row_key))))
 
-    def _query(self, statement, params=None, *, limit: int, timeout_s: float) -> dict:
+    def _query(self, statement, params=None, *, limit: int, timeout_s: float,
+               scope: Scope | None = None, one_statement: bool = False) -> dict:
         """Run trusted or checked SQL in a read-only transaction that is always rolled back."""
         import psycopg
 
@@ -180,8 +190,8 @@ class PostgresDatabase:
             with self.pool.connection() as conn:
                 try:
                     with conn.cursor() as cur:
-                        self._read_only(conn, timeout_s)
-                        cur.execute(statement, params)
+                        self._read_only(conn, timeout_s, scope or {})
+                        cur.execute(statement, params, prepare=one_statement or None)
                         columns = [d.name for d in cur.description or []]
                         fetched = cur.fetchmany(limit + 1) if cur.description else []
                 finally:
@@ -204,16 +214,21 @@ class PostgresDatabase:
         sql: str,
         limit: int = DEFAULT_ROW_LIMIT,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        scope: Scope | None = None,
     ) -> dict:
-        """Run one model-written query. Same result shape as ``Database.run_sql``."""
+        """Run one model-written query. Same result shape as ``Database.run_sql``. `scope` limits
+        the rows, for example ``{"country": ("France",)}``; None or empty: every row."""
         try:
             cleaned = check_postgres_sql(sql, self.schema)
         except SqlRejected as exc:
             return {"ok": False, "error": str(exc)}
+        if scope and (problem := self._unprotected(cleaned)):
+            return {"ok": False, "error": problem}
         # psycopg would read a '%' as a placeholder without params; this keeps it literal.
-        return self._query(cleaned.replace("%", "%%"), (), limit=limit, timeout_s=timeout_s)
+        return self._query(cleaned.replace("%", "%%"), (), limit=limit, timeout_s=timeout_s,
+                           scope=scope, one_statement=True)
 
-    def estimate(self, sql: str) -> dict:
+    def estimate(self, sql: str, scope: Scope | None = None) -> dict:
         """The planner's estimate for one model-written query, without running it.
 
         ``{"ok": True, "cost": float, "rows": int}``. The cost has no unit; it is good for
@@ -223,11 +238,31 @@ class PostgresDatabase:
         except SqlRejected as exc:
             return {"ok": False, "error": str(exc)}
         plan = self._query("EXPLAIN (FORMAT JSON) " + cleaned.replace("%", "%%"), (),
-                           limit=1, timeout_s=DEFAULT_TIMEOUT_S)
+                           limit=1, timeout_s=DEFAULT_TIMEOUT_S, scope=scope,
+                           one_statement=True)
         if not plan["ok"]:
             return plan
         top = plan["rows"][0][0][0]["Plan"]
         return {"ok": True, "cost": float(top["Total Cost"]), "rows": int(top["Plan Rows"])}
+
+    def _unprotected(self, sql: str) -> str | None:
+        """Why a limited person cannot read this yet: a table or view without row security.
+
+        The rules file says what should be protected; this asks the database what is. Which of
+        these tables are meant for everybody is policy.py's decision, through `shared`."""
+        names = [t.name for t in sqlglot.parse_one(sql, read="postgres").find_all(exp.Table)]
+        found = self._query(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = ANY (%s) AND NOT c.relrowsecurity "
+            "AND NOT c.relname = ANY (%s) LIMIT 1",
+            (self.schema, names, sorted(self.shared_tables)), limit=1,
+            timeout_s=DEFAULT_TIMEOUT_S,
+        )
+        if not found["ok"]:
+            return found["error"]
+        if found["rows"]:
+            return f"{found['rows'][0][0]!r} has no row-level security yet (pg_setup rows)."
+        return None
 
     # ------------------------------------------------- schema helpers (trusted code)
     def list_tables(self) -> list[str]:
@@ -241,7 +276,7 @@ class PostgresDatabase:
             raise ConnectionError(result["error"])
         return [r[0] for r in result["rows"]]
 
-    def describe_table(self, table: str) -> dict:
+    def describe_table(self, table: str, scope: Scope | None = None) -> dict:
         """Columns, primary key, foreign keys and 3 sample rows of one table."""
         from psycopg import sql
 
@@ -274,8 +309,9 @@ class PostgresDatabase:
             sql.SQL("SELECT * FROM {}.{} LIMIT 3").format(
                 sql.Identifier(self.schema), sql.Identifier(table)
             ),
-            limit=3, timeout_s=DEFAULT_TIMEOUT_S,
-        )
+            limit=3, timeout_s=DEFAULT_TIMEOUT_S, scope=scope,
+        ) if not scope or not self._unprotected(f'SELECT * FROM "{table}"') else {
+            "ok": True, "rows": []}
         for part in (cols, fks, sample):
             if not part["ok"]:
                 return part

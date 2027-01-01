@@ -1,0 +1,5 @@
+{
+  "france_manager": {"rows": {"country": ["France"]}, "see_personal_data": true},
+  "iberia_analyst": {"rows": {"country": ["Spain", "Portugal"]}},
+  "marketing": {"min_group_size": 5}
+}

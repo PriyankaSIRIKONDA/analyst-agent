@@ -49,6 +49,10 @@ article h2 { font-size: 15px; font-weight: 500; margin: 0 0 8px; color: var(--in
 .actions { display: flex; gap: 8px; margin-top: 12px; }
 .warning { color: var(--warn); font-size: 14px; margin: 0 0 12px; }
 .meta { color: var(--ink-2); font-size: 13px; margin: 12px 0 0; }
+.rating { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px;
+  color: var(--ink-2); font-size: 14px; }
+.rating button { font-size: 13px; padding: 4px 12px; }
+.rating button[aria-pressed="true"] { border-color: var(--series); color: var(--series); }
 details { border-top: 1px solid var(--line); padding: 10px 0 0; margin-top: 10px; }
 summary { cursor: pointer; font-size: 14px; }
 pre { overflow-x: auto; font: 13px/1.5 ui-monospace, monospace; margin: 8px 0 0;

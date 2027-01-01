@@ -14,6 +14,10 @@ The URL is read from the environment, never from the command line, so the passwo
 show up in the process list. ``--docs-store pgvector`` searches the documents in Postgres
 (RAG_DATABASE_URL, EMBED_MODEL) instead of the in-memory BM25 index.
 
+A client of this server has one role for all its calls, `analyst` unless ``--role`` or MCP_ROLE says
+otherwise: its tables, masked personal data, its rows, its minimum group size (gate.py). The API is
+the exception. It signs each call with MCP_CALLER_KEY, so the rows follow the person who asks.
+
 Stdout carries the stdio protocol, so nothing in this module prints to it; messages go to stderr.
 """
 
@@ -25,11 +29,14 @@ import os
 import sys
 from pathlib import Path
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
+from analyst_agent.access import CALLER_META
 from analyst_agent.db import DEFAULT_TIMEOUT_S
+from analyst_agent.gate import Gate
 from analyst_agent.pg_db import open_database
+from analyst_agent.policy import DEFAULT_ROLE, Policy
 from analyst_agent.tools import MAX_CELL_CHARS, MODEL_ROW_LIMIT, DocsIndex, ToolBox, dialect_name
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,11 +74,16 @@ def build_server(
     db,
     docs=None,
     sql_timeout_s: float = DEFAULT_TIMEOUT_S,
+    *,
+    policy: Policy | None = None,
+    role: str | None = None,
+    caller_key: str | None = None,
 ) -> MCPServer:
     """Create the MCP server over one database and, optionally, one docs store.
 
     `db` is a SQLite path, a postgresql:// URL or an open database object. `docs` is a
     markdown file or folder (BM25 index), a store object with ``.search()``, or None.
+    `policy`, `role` and `caller_key` decide what a call may do, see gate.py.
     """
     if isinstance(db, str | Path):
         db = open_database(db)
@@ -79,6 +91,12 @@ def build_server(
         docs = DocsIndex.from_file(docs)
     dialect = dialect_name(db)
     toolbox = ToolBox(db, docs, sql_timeout_s=sql_timeout_s)
+    gate = Gate(toolbox, policy or Policy(), role, caller_key)
+
+    def run(name: str, arguments: dict, ctx: Context) -> CallToolResult:
+        meta = ctx.request_context.meta or {}
+        return to_result(gate.call(name, arguments, meta.get(CALLER_META)))
+
     server = MCPServer(SERVER_NAME, instructions=INSTRUCTIONS)
 
     @server.tool(
@@ -90,8 +108,8 @@ def build_server(
         ),
         annotations=READ_ONLY,
     )
-    def list_tables() -> CallToolResult:
-        return to_result(toolbox.call("list_tables", {}))
+    def list_tables(ctx: Context) -> CallToolResult:
+        return run("list_tables", {}, ctx)
 
     @server.tool(
         name="describe_table",
@@ -103,8 +121,8 @@ def build_server(
         ),
         annotations=READ_ONLY,
     )
-    def describe_table(table: str) -> CallToolResult:
-        return to_result(toolbox.call("describe_table", {"table": table}))
+    def describe_table(table: str, ctx: Context) -> CallToolResult:
+        return run("describe_table", {"table": table}, ctx)
 
     @server.tool(
         name="run_sql",
@@ -120,8 +138,8 @@ def build_server(
         ),
         annotations=READ_ONLY,
     )
-    def run_sql(sql: str) -> CallToolResult:
-        return to_result(toolbox.call("run_sql", {"sql": sql}))
+    def run_sql(sql: str, ctx: Context) -> CallToolResult:
+        return run("run_sql", {"sql": sql}, ctx)
 
     if hasattr(db, "estimate"):
 
@@ -134,8 +152,8 @@ def build_server(
             ),
             annotations=READ_ONLY,
         )
-        def estimate_sql(sql: str) -> CallToolResult:
-            return to_result(db.estimate(sql))
+        def estimate_sql(sql: str, ctx: Context) -> CallToolResult:
+            return run("estimate_sql", {"sql": sql}, ctx)
 
     if docs is not None:
         how = (
@@ -156,8 +174,8 @@ def build_server(
             ),
             annotations=READ_ONLY,
         )
-        def search_docs(query: str) -> CallToolResult:
-            return to_result(toolbox.call("search_docs", {"query": query}))
+        def search_docs(query: str, ctx: Context) -> CallToolResult:
+            return run("search_docs", {"query": query}, ctx)
 
     return server
 
@@ -173,6 +191,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--docs-store", choices=["bm25", "pgvector"], default="bm25",
                         help="pgvector: search rag.chunks through RAG_DATABASE_URL")
     parser.add_argument("--no-docs", action="store_true", help="do not expose search_docs")
+    parser.add_argument("--role", default=os.getenv("MCP_ROLE") or DEFAULT_ROLE,
+                        help="what a client of this server may do (default: MCP_ROLE, else "
+                        f"{DEFAULT_ROLE}). Roles: ROLES_PATH and docs/security.md")
     parser.add_argument("--sql-timeout", type=float, default=DEFAULT_TIMEOUT_S, help="seconds")
     parser.add_argument("--transport", choices=["stdio", "http"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1", help="http only")
@@ -205,11 +226,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         docs = open_docs(args)
         db = open_database(sql_url or args.db)
+        server = build_server(
+            db, docs, sql_timeout_s=args.sql_timeout, policy=Policy.from_env(ROOT),
+            role=args.role, caller_key=os.getenv("MCP_CALLER_KEY") or None,
+        )
     except Exception as exc:  # bad URL, server down, empty store: say why and stop
         print(f"analyst-agent-mcp: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
-    server = build_server(db, docs, sql_timeout_s=args.sql_timeout)
     if args.transport == "http":
         print(
             f"analyst-agent-mcp: serving on http://{args.host}:{args.port}/mcp", file=sys.stderr
