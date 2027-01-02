@@ -189,8 +189,9 @@ class ToolBox:
         schemas.append(run_sql_schema(dialect_name(self.db)))
         return schemas
 
-    def call(self, name: str, arguments: dict) -> dict:
-        """Run the tool called `name`. Unknown tools or bad arguments give an error dict."""
+    def call(self, name: str, arguments: dict, scope: dict | None = None) -> dict:
+        """Run the tool called `name`. Unknown tools or bad arguments give an error dict.
+        `scope` limits the rows (access.py); None: every row."""
         try:
             if name == "list_tables":
                 return {
@@ -199,28 +200,29 @@ class ToolBox:
                     "dialect": getattr(self.db, "dialect", "sqlite"),
                 }
             if name == "describe_table":
-                return self._describe_table(arguments["table"])
+                return self._describe_table(arguments["table"], scope)
             if name == "search_docs" and self.docs is not None:
                 out = {"ok": True, "results": self.docs.search(arguments["query"])}
                 if getattr(self.docs, "min_similarity", None) is not None:
                     out["min_similarity"] = self.docs.min_similarity  # weak-match bar
                 return out
             if name == "run_sql":
-                return self._run_sql(arguments["sql"])
+                return self._run_sql(arguments["sql"], scope)
         except KeyError as exc:
             return {"ok": False, "error": f"Missing argument: {exc}"}
         return {"ok": False, "error": f"Unknown tool: {name}"}
 
-    def _run_sql(self, sql: str) -> dict:
+    def _run_sql(self, sql: str, scope: dict | None) -> dict:
         """Run the query with the model-facing row limit and cell truncation."""
-        result = self.db.run_sql(sql, limit=self.model_row_limit, timeout_s=self.sql_timeout_s)
+        result = self.db.run_sql(sql, limit=self.model_row_limit, timeout_s=self.sql_timeout_s,
+                                 scope=scope)
         if result["ok"]:
             result["rows"] = shorten_rows(result["rows"])
         return result
 
-    def _describe_table(self, table: str) -> dict:
+    def _describe_table(self, table: str, scope: dict | None) -> dict:
         """Describe a table; sample rows get the same cell truncation."""
-        result = self.db.describe_table(table)
+        result = self.db.describe_table(table, scope)
         if result["ok"]:
             result["sample_rows"] = shorten_rows(result["sample_rows"])
         return result

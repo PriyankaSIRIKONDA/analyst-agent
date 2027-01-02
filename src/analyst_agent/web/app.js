@@ -129,6 +129,7 @@ function show(question, data) {
     card.append(el("p", { class: "warning" },
       `Check this answer: ${data.unsupported_numbers.join(", ")} is not in the data it was written from.`));
   }
+  if (data.note) card.append(el("p", { class: "warning" }, data.note));
   if (data.rows.length) {
     const picture = chart(data.columns, data.rows);
     if (picture) card.append(picture);
@@ -142,7 +143,54 @@ function show(question, data) {
   }
   const cost = data.cost_usd === null ? "" : ` · $${data.cost_usd.toFixed(5)}`;
   card.append(el("p", { class: "meta" }, `${(data.latency_ms / 1000).toFixed(1)} s${cost}`));
+  if (data.answer_id && !demo) card.append(rating(data.answer_id));
   $("answers").prepend(card);
+}
+
+// "Wrong" and "Not clear" are two questions: a wrong number needs another query, an unclear answer
+// needs another way to show the same number.
+function rating(id) {
+  const box = el("div", { class: "rating", role: "group", "aria-label": "Did this help?" },
+    el("span", {}, "Did this help?"));
+  for (const [value, word] of [["helpful", "Yes"], ["wrong", "Wrong"], ["unclear", "Not clear"]]) {
+    const button = el("button", { type: "button", class: "quiet", "aria-pressed": "false" }, word);
+    button.addEventListener("click", async () => {
+      const response = await fetch(`/answers/${id}/feedback`,
+        { method: "POST", headers: headers(), body: JSON.stringify({ value }) }).catch(() => null);
+      if (!response || !response.ok) {
+        $("notice").textContent = "Your feedback could not be saved. Please try again.";
+        return;
+      }
+      for (const other of box.querySelectorAll("button")) {
+        other.setAttribute("aria-pressed", String(other === button));
+      }
+    });
+    box.append(button);
+  }
+  return box;
+}
+
+// For admins: how many answers nobody had to ask again or called wrong.
+async function loadQuality() {
+  const data = await fetch("/quality", { headers: headers() }).then((r) => (r.ok ? r.json() : null));
+  if (!data || !data.answers) return null;
+  const headline = data.without_asking_again, labels = data.labels;
+  const percent = (v) => `${Math.round(v * 100)}%`;
+  const card = el("article", {}, el("h2", {}, `Answers of the last ${data.days} days`));
+  card.append(el("p", { class: "answer" }, headline.of
+    ? `${headline.count} of ${headline.of} answers show no sign of a problem (${percent(headline.share)}, `
+      + `likely between ${percent(headline.interval[0])} and ${percent(headline.interval[1])}).`
+    : "It is too early to say: every answer is less than 15 minutes old."));
+  card.append(table(["What happened", "Answers"], [
+    ["Used or marked as helpful", labels.success], ["Wrong, or no answer", labels.correctness_failure],
+    ["Right, but not clear or not trusted", labels.trust_failure],
+    ["No reaction", labels.unknown], ["Too early to say", labels.open]]));
+  card.append(el("p", { class: "meta" }, data.note));
+  if (data.failures.length) {
+    card.append(fold(`Answers to look at (${data.failures.length})`, table(["Question", "Problem"],
+      data.failures.map((f) => [f.question, f.label === "trust_failure" ? "Not clear" : "Wrong"]))));
+  }
+  return card;
 }
 
 // A query that needs a human: show it, then look for the decision until the answer is there.
@@ -173,6 +221,13 @@ function showWaiting(question, data) {
 async function loadReviews() {
   const who = await fetch("/me", { headers: headers() }).then((r) => (r.ok ? r.json() : null));
   $("reviews").replaceChildren();
+  const limits = who ? Object.values(who.rows).map((v) => v.join(", ") || "nothing") : [];
+  if (who && who.min_group_size) limits.push(`groups of at least ${who.min_group_size} people`);
+  $("scope").textContent = limits.length ? `You see: ${limits.join("; ")}.` : "";
+  if (who && who.admin) {
+    const card = await loadQuality();
+    if (card) $("reviews").append(card);
+  }
   if (!who || !who.approve) return;
   const items = await fetch("/approvals?status=pending", { headers: headers() })
     .then((r) => (r.ok ? r.json() : []));
@@ -195,7 +250,7 @@ async function loadReviews() {
     card.append(el("div", { class: "actions" }, decide("Approve", ""), decide("Reject", "quiet")));
     cards.push(card);
   }
-  $("reviews").replaceChildren(...cards);
+  $("reviews").append(...cards);
 }
 
 function headers() {

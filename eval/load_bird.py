@@ -2,6 +2,9 @@
 
 Usage (use an absolute path for --bird-dir):
     python eval/load_bird.py --bird-dir F:\\Downloads\\Portfolio_Projects\\bird_data
+    # the held-out set: only questions that are not in a file you already used
+    python eval/load_bird.py --bird-dir <dir> --n 500 --exclude-gold data/bird/bird150.jsonl \\
+        --out data/bird/heldout/bird_heldout.jsonl --docs-dir data/bird/heldout/docs
 
 What it does:
 1. Finds mini_dev_sqlite.json and the dev_databases folder somewhere under --bird-dir.
@@ -162,6 +165,32 @@ def sha256_of(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def question_key(text: str) -> str:
+    """The question text without case or spacing, to recognise the same question twice."""
+    return " ".join(text.lower().split())
+
+
+def used_questions(path: Path) -> tuple[set[str], set[tuple[str, str]]]:
+    """The ids and the (database, question) pairs of a gold file."""
+    rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return {r["id"] for r in rows}, {(r["db_id"], question_key(r["question"])) for r in rows}
+
+
+def leave_out(
+    records: list[tuple[str, dict]], used: tuple[set[str], set[tuple[str, str]]]
+) -> list[tuple[str, dict]]:
+    """The records whose id and question are not in `used`, each question once."""
+    ids, seen = used[0], set(used[1])
+    fresh = []
+    for qid, rec in records:
+        key = (rec["db_id"], question_key(rec["question"]))
+        if f"bird_{qid}" in ids or key in seen:
+            continue
+        seen.add(key)
+        fresh.append((qid, rec))
+    return fresh
+
+
 def select_records(
     bird_dir: Path, records: list[tuple[str, dict]], n: int, seed: int, gold_timeout: float
 ) -> tuple[list[dict], Counter, list[str]]:
@@ -199,13 +228,16 @@ def select_records(
 
 
 def build_dataset(
-    bird_dir: Path, n: int, seed: int, out: Path, docs_dir: Path, gold_timeout: float
+    bird_dir: Path, n: int, seed: int, out: Path, docs_dir: Path, gold_timeout: float,
+    exclude_gold: Path | None = None,
 ) -> dict:
     """Create the gold JSONL, the docs files and the manifest. Returns the manifest."""
     json_path = find_json(bird_dir)
-    kept, drops, rejected = select_records(
-        bird_dir, load_records(json_path), n, seed, gold_timeout
-    )
+    records = load_records(json_path)
+    available = len(records)
+    if exclude_gold is not None:
+        records = leave_out(records, used_questions(exclude_gold))
+    kept, drops, rejected = select_records(bird_dir, records, n, seed, gold_timeout)
     if rejected:
         raise GuardrailRejected(rejected)  # nothing has been written yet
 
@@ -225,6 +257,8 @@ def build_dataset(
         "seed": seed,
         "kept": len(kept),
         "drops": dict(drops),
+        "excluded": available - len(records),
+        "exclude_gold": exclude_gold.name if exclude_gold else None,
         "difficulty": dict(Counter(row["difficulty"] for row in kept)),
     }
     manifest_path = out.parent / "manifest.json"
@@ -242,6 +276,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, default=ROOT / "data" / "bird" / "bird150.jsonl")
     parser.add_argument("--docs-dir", type=Path, default=ROOT / "data" / "bird" / "docs")
     parser.add_argument("--gold-timeout", type=float, default=10.0)
+    parser.add_argument("--exclude-gold", type=Path, default=None,
+                        help="Gold file whose questions must not be in the new set")
     return parser.parse_args(argv)
 
 
@@ -249,7 +285,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         manifest = build_dataset(
-            args.bird_dir, args.n, args.seed, args.out, args.docs_dir, args.gold_timeout
+            args.bird_dir, args.n, args.seed, args.out, args.docs_dir, args.gold_timeout,
+            exclude_gold=args.exclude_gold,
         )
     except GuardrailRejected as exc:
         print("ERROR: the guardrails rejected valid-looking gold SQL. Nothing was written.")

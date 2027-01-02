@@ -3,14 +3,16 @@
     python -m analyst_agent.pg_setup roles    # schemas shop + rag, roles analyst_sql + analyst_rag
     python -m analyst_agent.pg_setup demo     # copy data/demo.db into the shop schema
     python -m analyst_agent.pg_setup docs     # chunk + embed + store data/docs/*.md (pgvector)
-    python -m analyst_agent.pg_setup all      # the three, in order
+    python -m analyst_agent.pg_setup rows     # row-level security from the access rules (--rules)
+    python -m analyst_agent.pg_setup all      # demo data with its row rules, docs
 
 It connects with the admin URL (DATABASE_URL, or --admin-url). The agent itself never uses
 that URL: it reads data through SQL_DATABASE_URL (role analyst_sql) and documents through
 RAG_DATABASE_URL (role analyst_rag), and both roles can only SELECT from their own schema.
 
 Role passwords come from SQL_READER_PASSWORD and RAG_READER_PASSWORD. Without them, local-only
-defaults are used and a warning is printed.
+defaults are used and a warning is printed. The same goes for ROW_SCOPE_KEY, which signs the rows
+a question may see (access.py): the agent and the database need the same key.
 """
 
 from __future__ import annotations
@@ -24,9 +26,12 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
+from analyst_agent.access import LOCAL_KEY, Rules, install_row_rules
+
 ROOT = Path(__file__).resolve().parents[2]
 DEMO_DB = ROOT / "data" / "demo.db"
 DOCS_DIR = ROOT / "data" / "docs"
+DEMO_RULES = ROOT / "data" / "access_rules.json"
 
 SQL_ROLE = "analyst_sql"
 RAG_ROLE = "analyst_rag"
@@ -102,6 +107,9 @@ def setup_roles(conn) -> None:
         conn.execute(sql.SQL(verb + " ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
                              "NOINHERIT NOREPLICATION CONNECTION LIMIT 20 PASSWORD {}")
                      .format(ident, password))
+        if conn.execute("SELECT rolbypassrls FROM pg_roles WHERE rolname = %s",
+                        (role,)).fetchone()[0]:
+            raise RuntimeError(f"{role} has BYPASSRLS: row-level access would not apply to it.")
         schema_id = sql.Identifier(schema)
         conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}")
                      .format(sql.Identifier(database), ident))
@@ -140,7 +148,16 @@ def load_demo(conn, sqlite_path: Path = DEMO_DB) -> dict:
     finally:
         src.close()
     grant_readers(conn)
+    load_rules(conn, DEMO_RULES)  # the tables are new, so their row rules are gone
     return counts
+
+
+def load_rules(conn, path: Path, schema: str = "shop") -> list[str]:
+    """Install the row rules of a file. Returns the tables that are now protected."""
+    key = os.getenv("ROW_SCOPE_KEY")
+    if not key:
+        print("warning: ROW_SCOPE_KEY is not set, using a local-only default key", file=sys.stderr)
+    return install_row_rules(conn, Rules.load(path), schema, SQL_ROLE, key or LOCAL_KEY)
 
 
 def grant_readers(conn) -> None:
@@ -162,10 +179,12 @@ def load_docs(conn, docs_dir: Path = DOCS_DIR, rebuild: bool = False) -> dict:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="pg_setup", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["roles", "demo", "docs", "all"])
+    parser.add_argument("command", choices=["roles", "demo", "docs", "rows", "all"])
     parser.add_argument("--admin-url", default=None, help="default: DATABASE_URL")
     parser.add_argument("--sqlite", type=Path, default=DEMO_DB, help="demo source for 'demo'")
     parser.add_argument("--docs", type=Path, default=DOCS_DIR, help="markdown folder for 'docs'")
+    parser.add_argument("--rules", type=Path, default=DEMO_RULES, help="access rules for 'rows'")
+    parser.add_argument("--schema", default="shop", help="schema of the tables in the rules")
     parser.add_argument("--rebuild", action="store_true", help="drop the rag store first")
     return parser.parse_args(argv)
 
@@ -185,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"roles: {SQL_ROLE} (shop, SELECT only), {RAG_ROLE} (rag, SELECT only)")
         if args.command in ("demo", "all"):
             print(f"demo: {load_demo(conn, args.sqlite)}")
+        if args.command == "rows":
+            print(f"rows: {', '.join(load_rules(conn, args.rules, args.schema))} protected")
         if args.command in ("docs", "all"):
             print(f"docs: {load_docs(conn, args.docs, rebuild=args.rebuild)}")
     return 0

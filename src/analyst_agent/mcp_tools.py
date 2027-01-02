@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -24,11 +25,13 @@ from pathlib import Path
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
+from analyst_agent.access import CALLER_META, Caller
 from analyst_agent.db import DEFAULT_TIMEOUT_S
 
 # What the server subprocess may see. API keys of the parent stay out, except the key of the
 # embedding provider when the server has to embed search queries (pgvector store).
-BASE_ENV = ("PATH", "PYTHONPATH", "HOME", "LANG", "SQL_DATABASE_URL", "SQL_SCHEMA")
+BASE_ENV = ("PATH", "PYTHONPATH", "HOME", "LANG", "SQL_DATABASE_URL", "SQL_SCHEMA",
+            "ROW_SCOPE_KEY", "ACCESS_RULES_PATH", "ROLES_PATH", "PII_COLUMNS")
 RAG_ENV = ("RAG_DATABASE_URL", "EMBED_MODEL", "EMBED_DIM")
 EMBED_KEYS = {"gemini/": "GEMINI_API_KEY", "mistral/": "MISTRAL_API_KEY"}
 
@@ -49,8 +52,9 @@ class MCPToolError(RuntimeError):
 class MCPTools:
     """Async context manager with one method that matters: ``await call(name, arguments)``."""
 
-    def __init__(self, server, *, read_timeout_s: float = 30.0):
+    def __init__(self, server, *, read_timeout_s: float = 30.0, caller_key: str | None = None):
         self._server = server
+        self._caller_key = caller_key  # shared with the server; signs who a call is for
         self._read_timeout_s = read_timeout_s
         self._stack: AsyncExitStack | None = None
         self._client: Client | None = None
@@ -77,13 +81,14 @@ class MCPTools:
         else:
             args += ["--no-docs"]
         args += ["--sql-timeout", str(sql_timeout_s)]
-        return cls(StdioServerParameters(
-            command=sys.executable, args=args, env=server_env(docs_store == "pgvector")
-        ))
+        key = secrets.token_urlsafe(32)  # known to this process and its subprocess only
+        env = server_env(docs_store == "pgvector") | {"MCP_CALLER_KEY": key}
+        return cls(StdioServerParameters(command=sys.executable, args=args, env=env),
+                   caller_key=key)
 
     @classmethod
-    def http(cls, url: str) -> MCPTools:
-        return cls(url)
+    def http(cls, url: str, caller_key: str | None = None) -> MCPTools:
+        return cls(url, caller_key=caller_key)
 
     @classmethod
     def in_process(
@@ -91,12 +96,15 @@ class MCPTools:
         db,
         docs=None,
         sql_timeout_s: float = DEFAULT_TIMEOUT_S,
+        policy=None,
     ) -> MCPTools:
         """Build the server in this process. `db` and `docs` are what build_server takes:
         paths, a postgresql:// URL, or open objects (tests pass a PgVectorStore)."""
         from analyst_agent.mcp_server import build_server
 
-        return cls(build_server(db, docs, sql_timeout_s=sql_timeout_s))
+        key = secrets.token_urlsafe(32)
+        return cls(build_server(db, docs, sql_timeout_s=sql_timeout_s, policy=policy,
+                                caller_key=key), caller_key=key)
 
     # ------------------------------------------------------------------ lifecycle
     async def __aenter__(self) -> MCPTools:
@@ -122,15 +130,22 @@ class MCPTools:
         return "search_docs" in self.tool_names
 
     # ------------------------------------------------------------------ calls
-    async def call(self, name: str, arguments: dict | None = None) -> dict:
+    async def call(self, name: str, arguments: dict | None = None,
+                   caller: Caller | None = None) -> dict:
         """Call one tool and return the server's dict: ``{"ok": True, ...}`` or ``{"ok": False,
-        "error": ...}``. A rejected or failing query is a normal result, not an exception."""
+        "error": ...}``. A rejected or failing query is a normal result, not an exception.
+        `caller`: who the call is for. It travels signed, beside the arguments."""
         if self._client is None:
             raise MCPToolError("MCPTools is not open; use `async with`.")
         if name not in self.tool_names:
             return {"ok": False, "error": f"Unknown tool: {name}"}
+        meta = None
+        if caller is not None:
+            if not self._caller_key:  # the server would answer for its own role instead
+                raise ValueError("Calls for a role need the server's MCP_CALLER_KEY.")
+            meta = {CALLER_META: caller.sign(self._caller_key)}
         try:
-            result = await self._client.call_tool(name, arguments or {})
+            result = await self._client.call_tool(name, arguments or {}, meta=meta)
         except Exception as exc:  # transport or protocol failure
             raise MCPToolError(f"MCP call {name} failed: {type(exc).__name__}: {exc}") from exc
         payload = getattr(result, "structured_content", None)

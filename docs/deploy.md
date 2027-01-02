@@ -51,5 +51,6 @@ as a brake, and the budget alert and the provider's own quota as the limit.
 Point the service at a Postgres with pgvector (Cloud SQL, Neon, Supabase), as in `docker-compose.yml`:
 run `python -m analyst_agent.pg_setup all` once with the admin URL, then give the service
 `DATABASE_URL`, `SQL_DATABASE_URL`, `RAG_DATABASE_URL` and `DOCS_STORE=pgvector` as secrets, and remove
-`PUBLIC_DEMO`. Conversations then survive restarts. Keep the database and the service in the same EU
+`PUBLIC_DEMO`. If roles are limited to some rows, set the same `ROW_SCOPE_KEY` (a long random text) for
+`pg_setup` and for the service, and `ACCESS_RULES_PATH` for the service. Conversations then survive restarts. Keep the database and the service in the same EU
 region when the data is personal.

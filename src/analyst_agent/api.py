@@ -22,6 +22,11 @@ visitor. A query that needs a human is answered with 202 and an approval id:
 Each question, decision and refused sign-in is written to the audit log (GET /audit, admins). The
 entry is written before the answer is sent: no record, no answer.
 
+Did the answer help? (success.py)
+
+    POST /answers/{id}/feedback        {"value": "helpful" | "wrong" | "unclear"}, your own answers
+    GET  /quality                      admins: how many answers nobody had to ask again
+
 Settings (environment or .env): DB_PATH, DOCS_PATH, MCP_URL, DATABASE_URL, SQL_DATABASE_URL,
 DOCS_STORE, RAG_DATABASE_URL, EMBED_MODEL, EMBED_DIM, MODEL*, API_KEYS, AUTH_DISABLED,
 RATE_LIMIT_PER_MINUTE, DAILY_QUERY_CAP, LANGFUSE_*, KNOWLEDGE_PATH, ADMIN_USERS, PUBLIC_DEMO,
@@ -57,6 +62,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from analyst_agent.access import Caller, narrow
 from analyst_agent.agent import AgentAnswer
 from analyst_agent.checkpoint import open_checkpointer
 from analyst_agent.graph import GraphAgent, GraphResult, dry_run_sql
@@ -76,6 +82,7 @@ from analyst_agent.security import (
     RateLimiter,
 )
 from analyst_agent.store import AppStore
+from analyst_agent.success import HELPFUL, UNCLEAR, WRONG, labelled, report
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
@@ -152,8 +159,17 @@ async def open_runtime():
         docs_path = ROOT / docs_env if docs_env else None
         mcp_url = os.getenv("MCP_URL")
         docs_store = os.getenv("DOCS_STORE", "bm25")
+        policy = Policy.from_env(ROOT)
+        if mcp_url and not os.getenv("MCP_CALLER_KEY"):
+            raise RuntimeError("MCP_URL needs MCP_CALLER_KEY, the same one as the MCP server: it "
+                               "proves to the server which person a question is for.")
+        if not mcp_url and not os.getenv("SQL_DATABASE_URL"):
+            limited = [r.name for r in policy.roles.values() if r.rows]
+            if limited:
+                raise RuntimeError(f"Roles {limited} are limited to some rows, which needs "
+                                   "Postgres (SQL_DATABASE_URL).")
         tools = (
-            MCPTools.http(mcp_url)
+            MCPTools.http(mcp_url, os.getenv("MCP_CALLER_KEY"))
             if mcp_url
             else MCPTools.stdio(db_path, docs_path, docs_store=docs_store)
         )
@@ -167,7 +183,6 @@ async def open_runtime():
         knowledge = KnowledgeStore(ROOT / knowledge_env) if knowledge_env else None
         if knowledge is not None:
             stack.callback(knowledge.close)
-        policy = Policy.from_env(ROOT)
         keys = KeyStore.from_env()
         for role in set(keys.roles.values()):
             policy.role(role)  # a typo in API_KEYS stops the start, not the first question
@@ -227,6 +242,8 @@ class AskResponse(BaseModel):
     columns: list[str] = Field(default_factory=list)
     rows: list[list] = Field(default_factory=list)
     truncated: bool = False
+    answer_id: str = ""  # for POST /answers/{id}/feedback
+    note: str = ""  # e.g. that groups of fewer than 5 people are left out
 
 
 class ApprovalNeeded(BaseModel):
@@ -238,6 +255,10 @@ class ApprovalNeeded(BaseModel):
     approval_id: str
     sql: str
     reasons: list[str]
+
+
+class Feedback(BaseModel):
+    value: str = Field(pattern=f"^({HELPFUL}|{WRONG}|{UNCLEAR})$")
 
 
 class CorrectionRequest(BaseModel):
@@ -327,6 +348,9 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
         try:
             who = recognise(runtime, key)
             role = runtime.policy.role(who.role)
+            unknown = set(who.rows) - set(runtime.policy.rules.rows)
+            if unknown:
+                raise PolicyError(f"This server cannot limit rows by {sorted(unknown)}.")
         except PolicyError as exc:
             refuse(request, runtime, who.user, 403, str(exc))
         except AuthError as exc:
@@ -335,7 +359,7 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
         wait = runtime.limiter.check(who.user)
         if wait is not None:
             raise HTTPException(429, "Rate limit reached.", headers={"Retry-After": str(wait)})
-        return Identity(who.user, role.name)
+        return Identity(who.user, role.name, narrow(role.rows, who.rows))
 
     def member(who: Identity = Depends(authenticate)) -> Identity:
         """A caller with a key or a token. Demo visitors can only ask questions."""
@@ -367,7 +391,8 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
         """The caller and what their role may do."""
         role = role_of(request, who)
         return {"user": who.user, "role": role.name, "approve": role.approve, "admin": role.admin,
-                "see_personal_data": role.see_personal_data}
+                "see_personal_data": role.see_personal_data,
+                "rows": who.rows, "min_group_size": role.min_group_size}
 
     @app.get("/health")
     def health() -> dict:
@@ -393,7 +418,8 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             sql=result.pending_sql or (result.answer.sql if result.answer else ""),
             tables=result.answer.tables_used if result.answer else [],
             rows=len(result.rows), citations=result.answer.citations if result.answer else [],
-            cost_usd=result.cost_usd, approval_reasons=result.approval_reasons, **detail,
+            cost_usd=result.cost_usd, approval_reasons=result.approval_reasons,
+            **({"rows_limited_to": who.rows} if who.rows else {}), **detail,
         )
         log.info(json.dumps({
             "event": action,
@@ -407,7 +433,30 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             "error": mask_text(result.error or "") or None,  # full error in the log only
         }))
 
-    def to_response(request: Request, public_thread: str, result: GraphResult) -> AskResponse:
+    async def remember(request: Request, who: Identity, result: GraphResult) -> str:
+        """Keep the answer for the success metric. Returns its id.
+
+        The rows are compared with the next few minutes' questions, then cleared. They are not
+        kept at all for a role that sees personal data."""
+        if result.status == "off_topic":
+            return ""
+        keep = result.status == "ok" and not role_of(request, who).see_personal_data
+        turn = await run_in_threadpool(
+            runtime_of(request).store.add_turn, actor=who.user, question=result.question,
+            status=result.status, sql=result.answer.sql if result.answer else "",
+            dialect=result.dialect,
+            result={"columns": result.columns, "rows": result.rows,
+                    "truncated": result.truncated} if keep and result.columns else None,
+            detail={"role": who.role, "route": result.route, "repairs": result.repairs_used,
+                    "rows": len(result.rows), "cost_usd": result.cost_usd,
+                    "ms": round(result.latency_ms), "error": result.error,
+                    "citations": result.answer.citations if result.answer else [],
+                    "unsupported_numbers": len(result.unsupported_numbers)},
+        )
+        return turn.id
+
+    def to_response(request: Request, public_thread: str, result: GraphResult,
+                    answer_id: str = "") -> AskResponse:
         """The answer, or the HTTP error of a run without one."""
         if result.answer is None:
             # Provider and stack details stay in the log; the client gets the status and an id.
@@ -431,6 +480,8 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             columns=result.columns,
             rows=result.rows,
             truncated=result.truncated,
+            note=result.note,
+            answer_id=answer_id,
         )
 
     @app.post("/ask", response_model=AskResponse, responses={202: {"model": ApprovalNeeded}})
@@ -446,7 +497,8 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             raise HTTPException(409, "The last question of this conversation is waiting for a "
                                      "reviewer. Start a new conversation or wait.")
         result = await runtime.agent.arun(
-            body.question, thread_id=thread, callbacks=runtime.callbacks, role=who.role
+            body.question, thread_id=thread, callbacks=runtime.callbacks, role=who.role,
+            rows=who.rows,
         )
         await run_in_threadpool(runtime.store.add_usage, who.user, result.cost_usd)
         if result.status == "needs_approval":
@@ -462,7 +514,35 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             )
             return JSONResponse(waiting.model_dump(), status_code=202)
         await record_answer(request, who, "ask", result)
-        return to_response(request, public_thread, result)
+        return to_response(request, public_thread, result, await remember(request, who, result))
+
+    # ---------------------------------------------------------------- did it help?
+
+    @app.post("/answers/{answer_id}/feedback", status_code=204)
+    def feedback(
+        answer_id: str, body: Feedback, request: Request, who: Identity = Depends(member)
+    ) -> None:
+        """Say whether your own answer helped. The last word counts."""
+        if not runtime_of(request).store.rate(answer_id, who.user, body.value):
+            raise HTTPException(404, "No such answer.")
+
+    @app.get("/quality")
+    def quality(
+        request: Request,
+        days: int = Query(default=30, ge=1, le=366),
+        who: Identity = Depends(member),
+    ) -> dict:
+        """Admins only: what became of the answers, and the latest ones that failed."""
+        if not role_of(request, who).admin:
+            raise HTTPException(403, "Only an admin can read the quality report.")
+        turns = runtime_of(request).store.turns(days)
+        failed = [
+            {"id": t.id, "at": t.at.isoformat(), "question": t.question, "sql": t.sql,
+             "label": name, "status": t.status}
+            for t, name in labelled(turns) if name in ("correctness_failure", "trust_failure")
+        ]
+        failed.sort(key=lambda f: f["at"], reverse=True)
+        return {"days": days, **report(turns), "failures": failed[:20]}
 
     # ---------------------------------------------------------------- approvals
 
@@ -615,7 +695,7 @@ def create_app(runtime_factory=open_runtime) -> FastAPI:
             raise HTTPException(404, f"No correction {item_id}.")
         if item.kind == "query" and item.status == "pending":
             output = await runtime_of(request).agent.tools.call(
-                "run_sql", {"sql": dry_run_sql(item.sql)}
+                "run_sql", {"sql": dry_run_sql(item.sql)}, Caller(who.role, who.rows)
             )
             if not output.get("ok"):
                 raise HTTPException(

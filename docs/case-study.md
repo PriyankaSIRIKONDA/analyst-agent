@@ -32,6 +32,10 @@ server. It costs a few milliseconds per call, and any other MCP client gets the 
 **One install per business.** Shared tenancy would be cheaper to host. Separate databases and processes
 mean that a mistake in a query check cannot show one client's data to another.
 
+**Rows are limited by the database, totals by the application.** A country manager's limit is a Postgres
+policy, because a filter added to generated SQL only has to be forgotten once. Postgres has no rule for
+group sizes, so that one is a rewrite of the query. All choices are in [decisions.md](decisions.md).
+
 **Refuse rather than guess.** When a CSV column can be read two ways, the loader says so. When a
 documents answer has no real citation, it is replaced by "I could not find this".
 
@@ -45,16 +49,21 @@ documents answer has no real citation, it is replaced by "I could not find this"
 - **Masking the output was not enough.** `replace(email, '@', '#')` and whole-row references came out
   unmasked in testing. The policy now refuses any use of a personal column beyond listing and counting,
   and each trick that worked once is a test.
+- **The first group-size check had holes.** A made-up id column, a condition in a `LEFT JOIN`, or `ROUND`
+  used as a switch could still single out one customer. Blocking tricks one by one did not work, so it was
+  rewritten to accept only what it understands.
 - **A small local model was not good enough.** Qwen2.5-3B on a laptop CPU got 7 of 28 demo questions right.
   It proves the system runs with no data leaving the machine, not that a 3B model can do the job.
 
 ## What is measured, and what is not
 
 Measured: BIRD and the first 20 demo questions with Gemini on the first engine, retrieval, the attack
-suites and the load test ([evaluation.md](evaluation.md)). Not measured yet: the LangGraph engine with
-real models on the 60 questions, Gemini embeddings, and any real client's data.
+suites, row access against a database without the other rows, and the load test
+([evaluation.md](evaluation.md)). Not measured yet: the LangGraph engine with real models on the 60
+demo questions, Gemini embeddings, any real client's data, and whether real users are helped. The
+[success metric](success-metric.md) for that is built, and its labels still need checking by hand.
 
 ## With more time
 
-Run the model comparison, then start with the largest failure on BIRD. After that: a shared
-rate limiter for several instances, and masking names in free text.
+Finish the [held-out run](heldout-plan.md), then a pilot with 3 to 5 people and about 200 answers labelled
+by hand, so that the success metric can be trusted. After that: a shared rate limiter for several instances, and masking names in free text.

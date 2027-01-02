@@ -5,6 +5,8 @@ person may *read* through the agent, whatever the model writes:
 
 * which tools (queries, documents) and which tables a role can use,
 * whether personal data is masked for it,
+* which rows of those tables (access.py: Postgres enforces it), and how many people an answer has to
+  be about at least (small_groups.py),
 * which queries wait for a human before they run.
 
 It checks the parsed SQL, not the prompt, so a model that was talked into something still cannot
@@ -36,7 +38,9 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
+from analyst_agent.access import AccessError, Rules, Scope, make_scope
 from analyst_agent.pii import DEFAULT_PII_COLUMNS, has_pii, mask_rows
+from analyst_agent.small_groups import GroupSizeError, protect
 
 DEFAULT_ROLE = "analyst"
 ALL = "*"
@@ -58,6 +62,9 @@ class Role:
     approval_for_personal_data: bool = True  # it returns personal data (see_personal_data only)
     approval_tables: tuple[str, ...] = ()  # it reads one of these tables
     approval_cost: float | None = 100_000.0  # Postgres planner cost above this; None: never
+    # Which rows, and how few people an answer may be about (access.py, small_groups.py):
+    rows: Scope = field(default_factory=dict)  # {"country": ("France",)}; empty: every row
+    min_group_size: int = 0  # 5: only totals about at least five people
 
     def allows_table(self, table: str) -> bool:
         return ALL in self.tables or table.lower() in {t.lower() for t in self.tables}
@@ -95,6 +102,7 @@ class Verdict:
     hidden_columns: frozenset[int]  # output positions that hold personal data
     hidden_names: frozenset[str]  # output names that do (for SELECT *)
     hide_all: bool = False  # personal data is transformed, so any column may hold it
+    sql: str = ""  # the query to run: the one checked, with its small groups left out
 
     @property
     def personal(self) -> bool:
@@ -105,6 +113,17 @@ class Verdict:
 class Policy:
     roles: dict[str, Role] = field(default_factory=lambda: dict(BUILT_IN))
     pii_columns: frozenset[str] = DEFAULT_PII_COLUMNS
+    rules: Rules = field(default_factory=Rules)  # how tables are tied to rows and people
+
+    def __post_init__(self):
+        for role in self.roles.values():  # a limit that cannot be applied stops the start
+            unknown = set(role.rows) - set(self.rules.rows)
+            if unknown:
+                raise AccessError(f"Role {role.name!r} is limited by {sorted(unknown)}, which the "
+                                  "access rules (ACCESS_RULES_PATH) do not define.")
+            if role.min_group_size and not self.rules.people:
+                raise AccessError(f"Role {role.name!r} has a min_group_size, but the access rules "
+                                  "do not say which tables hold people.")
 
     @classmethod
     def from_env(cls, root: Path | None = None) -> Policy:
@@ -118,7 +137,7 @@ class Policy:
             for name, settings in json.loads(target.read_text("utf-8")).items():
                 roles[name] = make_role(name, settings, roles.get(name, BUILT_IN[DEFAULT_ROLE]))
         extra = {c.strip().lower() for c in os.getenv("PII_COLUMNS", "").split(",") if c.strip()}
-        return cls(roles, DEFAULT_PII_COLUMNS | extra)
+        return cls(roles, DEFAULT_PII_COLUMNS | extra, Rules.from_env(root))
 
     def role(self, name: str) -> Role:
         try:
@@ -145,8 +164,10 @@ class Policy:
         return {**info, "sample_rows": mask_rows(info.get("sample_rows", []), hidden)}
 
     # ---------------------------------------------------------------- the query
-    def check(self, sql: str, dialect: str, role: Role, catalog: Catalog) -> Verdict:
-        """Raise PolicyError unless `role` may run `sql`. Assumes the read-only check passed."""
+    def check(self, sql: str, dialect: str, role: Role, catalog: Catalog,
+              rows: Scope | None = None) -> Verdict:
+        """Raise PolicyError unless `role` may run `sql`. Assumes the read-only check passed.
+        `rows`: the caller's own scope when it is narrower than the role's."""
         try:
             statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
         except SqlglotError as exc:
@@ -167,6 +188,16 @@ class Policy:
         for table in sorted(used):
             if not role.allows_table(table):
                 raise PolicyError(f"The role {role.name!r} may not read the table {table!r}.")
+            dimension = self.rules.uncovered(table, role.rows if rows is None else rows)
+            if dimension is not None:
+                raise PolicyError(f"{table!r} is not available: nothing says which of its rows "
+                                  f"belong to your {dimension}.")
+        if role.min_group_size:
+            try:
+                sql = protect(sql, dialect, role.min_group_size, self.rules.people,
+                              self.rules.identifiers)
+            except GroupSizeError as exc:
+                raise PolicyError(str(exc)) from None
 
         personal = set(self.pii_columns).union(*catalog.personal.values()) if used else set()
         columns, names = self._output_columns(tree, personal, used, catalog)
@@ -177,7 +208,8 @@ class Policy:
             if not role.see_personal_data:
                 raise
             hide_all = True  # allowed for this role, but the model may not see any of it
-        return Verdict(tuple(sorted(used)), frozenset(columns), frozenset(names), hide_all)
+        return Verdict(tuple(sorted(used)), frozenset(columns), frozenset(names), hide_all,
+                       sql)
 
     @staticmethod
     def _output_columns(tree, personal: set[str], used: set[str], catalog: Catalog):
@@ -271,7 +303,8 @@ class Policy:
         if watched:
             reasons.append(f"It reads {', '.join(sorted(watched))}.")
         if role.approval_cost is not None and cost is not None and cost > role.approval_cost:
-            reasons.append(
+            # The estimate comes from statistics about every row: no numbers for a limited role
+            reasons.append("It is expensive." if role.rows or role.min_group_size else
                 f"It is expensive: estimated cost {cost:,.0f}, limit {role.approval_cost:,.0f}."
             )
         return reasons
@@ -296,5 +329,8 @@ def make_role(name: str, settings: dict, base: Role) -> Role:
     if unknown:
         raise ValueError(f"Role {name!r}: unknown settings {sorted(unknown)}")
     lists: Iterable[str] = ("tables", "approval_tables")
-    clean = {k: tuple(v) if k in lists else v for k, v in settings.items()}
+    clean = {k: tuple(v) if k in lists else make_scope(v) if k == "rows" else v
+             for k, v in settings.items()}
+    if not isinstance(clean.get("min_group_size", 0), int) or clean.get("min_group_size", 0) < 0:
+        raise ValueError(f"Role {name!r}: min_group_size must be a whole number")
     return replace(base, name=name, **clean)

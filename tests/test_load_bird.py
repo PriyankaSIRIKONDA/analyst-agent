@@ -96,3 +96,26 @@ def test_write_statement_as_gold_stops_without_output(tmp_path, capsys):
     assert code == 1
     assert "bird_500" in capsys.readouterr().out
     assert not out.exists()
+
+
+def test_exclude_gold_leaves_out_used_questions_and_repeats(tmp_path):
+    repeats = [
+        {"question_id": 200, "db_id": "shop", "question": "Q0 ", "evidence": "",
+         "SQL": "SELECT name FROM items WHERE id = 0", "difficulty": "simple"},
+        {"question_id": 201, "db_id": "shop", "question": "new", "evidence": "",
+         "SQL": "SELECT COUNT(*) FROM items", "difficulty": "simple"},
+        {"question_id": 202, "db_id": "shop", "question": "New", "evidence": "",
+         "SQL": "SELECT COUNT(*) FROM items", "difficulty": "simple"},
+    ]
+    bird_dir = make_tree(tmp_path, records(repeats))
+    used = tmp_path / "used.jsonl"
+    used.write_text(
+        "".join(json.dumps({"id": f"bird_{10 + i}", "db_id": "shop", "question": f"q{i}"}) + "\n"
+                for i in range(4)), encoding="utf-8")
+    out = tmp_path / "held" / "held.jsonl"
+    manifest = build_dataset(bird_dir, 50, 42, out, tmp_path / "held" / "docs", 5.0,
+                             exclude_gold=used)
+    ids = {json.loads(line)["id"] for line in out.read_text(encoding="utf-8").splitlines()}
+    # q0-q3 are used, 200 repeats q0, 202 repeats 201, 99 has broken gold SQL
+    assert ids == {"bird_14", "bird_15", "bird_6", "bird_201"}
+    assert manifest["excluded"] == 6 and manifest["exclude_gold"] == "used.jsonl"

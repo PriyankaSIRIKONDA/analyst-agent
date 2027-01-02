@@ -29,6 +29,7 @@ services:
       DATABASE_URL: postgresql://analyst:${POSTGRES_PASSWORD:-analyst-local-only}@postgres:5432/analyst
       SQL_READER_PASSWORD: ${SQL_READER_PASSWORD:-analyst-sql-local-only}
       RAG_READER_PASSWORD: ${RAG_READER_PASSWORD:-analyst-rag-local-only}
+      ROW_SCOPE_KEY: ${ROW_SCOPE_KEY:-row-scope-local-only}
       EMBED_MODEL: ${EMBED_MODEL:-hash}
       EMBED_DIM: ${EMBED_DIM:-768}
     depends_on:
@@ -48,6 +49,9 @@ services:
       # the agent's data and documents: SELECT-only roles
       SQL_DATABASE_URL: postgresql://analyst_sql:${SQL_READER_PASSWORD:-analyst-sql-local-only}@postgres:5432/analyst
       RAG_DATABASE_URL: postgresql://analyst_rag:${RAG_READER_PASSWORD:-analyst-rag-local-only}@postgres:5432/analyst
+      # signs the rows a question may see: the same key as in setup
+      ROW_SCOPE_KEY: ${ROW_SCOPE_KEY:-row-scope-local-only}
+      ACCESS_RULES_PATH: ${ACCESS_RULES_PATH:-data/access_rules.json}
       DOCS_STORE: pgvector
       EMBED_MODEL: ${EMBED_MODEL:-hash}
       EMBED_DIM: ${EMBED_DIM:-768}

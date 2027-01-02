@@ -21,6 +21,10 @@ this picture comes from a scripted model.*
 - **It keeps to your role.** Tables are open or closed per role, personal data is masked before the
   model sees it, sensitive queries wait for another person's approval, and an audit log records who
   asked what. See [docs/security.md](docs/security.md).
+- **It keeps to your rows.** The manager for France gets French orders only, and Postgres enforces it.
+  Tested against a database that really holds nothing else: 96 comparisons, 0 differences.
+- **Totals do not give one person away.** For roles that only need totals, groups of fewer than 5
+  people are removed before the data leaves the database.
 - **It is measured.** Accuracy comes with a confidence interval, and the failures are published too.
 
 ## Use it on your own data
@@ -42,14 +46,35 @@ path, from the first export to a measured accuracy, is in [docs/onboarding.md](d
 | Demo shop, first 20 questions | gemini-3.5-flash-lite, v0 loop | 20/20 (16/20 without the documents) |
 | Demo shop, 28 questions, laptop CPU, offline | Qwen2.5-3B, v0 loop | 7/28 |
 | Document retrieval, 18 questions, recall@4 | BM25 and pgvector, no model | 0.94 |
+| Row access, 32 queries for 3 sets of countries, Postgres | none | 0 leaks in 96 comparisons |
 | Attack suite, SQLite and Postgres | none (scripted, compromised) | 0 breaches in 52 runs |
 | Load, one process, 100 users at once | none (scripted, 2.4 s of model time) | p50 3.5 s, p95 5.6 s, 0 errors |
 | LangGraph engine, 60 questions, Gemini and Mistral | | not run yet |
 
 On BIRD, three prompt rules in the new version were written after reading the first version's errors on
-these same questions, so 66.9% may be a little optimistic for new questions.
+these same questions, so 66.9% may be a little optimistic for new questions. A run on 349 unused
+questions is under way, with its rules [written down before it started](docs/heldout-plan.md).
 
-Method, reports and what went wrong: [docs/evaluation.md](docs/evaluation.md).
+Method, reports and what went wrong: [docs/evaluation.md](docs/evaluation.md). To get the number
+again: [docs/reproduce.md](docs/reproduce.md).
+
+## Does it help the person who asks?
+
+A benchmark cannot say. So each answer is followed by what the person does next:
+
+![An answer for a role that only sees totals, with the feedback buttons](docs/answer.png)
+
+*A role that only gets totals about at least 5 people, and the feedback buttons. Real data path, scripted
+model.*
+
+- They ask again and the result **changes**: the first answer was wrong. Fix the query.
+- They ask again and the result is **the same**: the number was right and the answer was not clear or
+  not trusted. Fix the presentation.
+- They build on it, or press "Yes": it helped. Silence counts as unknown, not as success.
+
+An admin sees the shares on the page, with the answers to look at. The rules agree with a person on 23 of
+26 scripted conversations. They have not been checked with real users yet, and the page says so. Rules,
+known misses and the limits for trusting them: [docs/success-metric.md](docs/success-metric.md).
 
 ## How it works
 
@@ -106,8 +131,20 @@ A follow-up question sends back the `thread_id` of the answer. Without `API_KEYS
 questions; `AUTH_DISABLED=true` is for your own machine only. Each key may ask 10 questions a minute
 and 200 a day by default. Every setting is explained in [.env.example](.env.example).
 
-To put it online on Cloud Run: [docs/deploy.md](docs/deploy.md). Why it is built this way, and what went
-wrong on the way: [docs/case-study.md](docs/case-study.md).
+To put it online on Cloud Run: [docs/deploy.md](docs/deploy.md).
+
+## Read more
+
+| Question | Page |
+|---|---|
+| What was the problem, and what went wrong on the way? | [case-study.md](docs/case-study.md) |
+| Why is it built this way, and what does each choice cost? | [decisions.md](docs/decisions.md) |
+| Who can see what, and what is not covered? | [security.md](docs/security.md) |
+| How good is it, and how is that measured? | [evaluation.md](docs/evaluation.md) |
+| Can I get the same number? | [reproduce.md](docs/reproduce.md) |
+| How do we know that it helps people? | [success-metric.md](docs/success-metric.md) |
+| How does the graph work? | [engine.md](docs/engine.md) |
+| How do I put my own data in? | [onboarding.md](docs/onboarding.md) |
 
 ## Repository layout
 
@@ -125,15 +162,19 @@ src/analyst_agent/
     models.py   which LiteLLM model each node uses
     checkpoint.py  Postgres (or memory) checkpointer
     security.py API keys (hashed), JWT, per-key rate limits
+    access.py   which rows a role may see: rules, signed scope, Postgres policies
+    small_groups.py  minimum group size: rewrites or refuses a query
+    gate.py     applies the caller's role to every MCP call
+    success.py  did the answer help? repeated questions, result matching, labels
     policy.py   roles: tables, personal data, which queries need an approval
     pii.py      finds and masks personal data
-    store.py    audit log and approval requests, in SQLite or Postgres
+    store.py    audit log, approval requests and answers, in SQLite or Postgres
     observability.py  Langfuse tracing, on when its keys are set
     knowledge.py   correction memory: verified queries and rules, approval, matching
     accuracy.py    value search, candidate vote, result check, worked examples (graph add-ons)
     grounding.py   hallucination check: numbers in the answer must be in the data
     onboard.py  a business's CSV files, Google Sheet or Postgres to a working install
-    api.py      FastAPI app: the web page, /ask, /approvals, /audit, /usage, /corrections, /health, /ready
+    api.py      FastAPI app: the web page, /ask, /approvals, /audit, /usage, /quality, /corrections, /health, /ready
     web/        the page: plain HTML, CSS and JavaScript, no build step
     mcp_server.py  read-only MCP server over the same tools
 eval/
@@ -153,12 +194,15 @@ eval/
     run_injection.py  runs them against a copy of the database and counts writes
     indirect_injection.jsonl  poisoned documents and prompt-leak requests
     attacks.jsonl     40 hostile queries; run_attacks.py sends them as a compromised model
+    row_access.jsonl  32 queries; run_row_access.py compares them with a database without hidden rows
+    conversations.jsonl  26 scripted conversations; run_success.py checks the success labels
     compare_models.py runs several models on the same questions, one table
     load_test.py      many users at once, scripted model
     check_gates.py    release gates (limits in gates.json)
     check_regression.py  compares a run with eval/baseline.json (or a minimum accuracy)
 data/
     demo.db
+    access_rules.json, roles.example.json  example of row limits and group size
     docs/       business documents: schema notes, KPI definitions, regions, policies, promotions
 deploy/             setup_gcp.sh (one-time Cloud Run setup), smoke_test.py
 Dockerfile, docker-compose.yml, .dockerignore

@@ -67,6 +67,7 @@ from langgraph.errors import NodeError, NodeTimeoutError
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy, interrupt
 
+from analyst_agent.access import Caller, Scope, make_scope, narrow
 from analyst_agent.accuracy import (
     CANDIDATE_STRATEGIES,
     CHECK_PROMPT,
@@ -181,6 +182,7 @@ class GraphState(TypedDict, total=False):
     knowledge_used: list[int]  # ids of the approved corrections the writer saw
     # policy (policy.py)
     role: str
+    rows: dict[str, list[str]]  # which rows the person may see (access.py); empty: all
     all_tables: list[str]  # every table, also the ones the role may not read
     personal: dict[str, list[str]]  # described table -> its personal columns
     approval_reasons: list[str]  # why the current query waits for a human
@@ -194,7 +196,7 @@ class GraphState(TypedDict, total=False):
     fallback: dict | None  # the result a check sent back, kept in case the fix fails
 
 
-def turn_input(question: str, role: str = DEFAULT_ROLE) -> dict:
+def turn_input(question: str, role: str = DEFAULT_ROLE, rows: Scope | None = None) -> dict:
     """The input of one turn. Every per-turn field is reset; only `history` carries over."""
     return {
         "question": question,
@@ -223,6 +225,7 @@ def turn_input(question: str, role: str = DEFAULT_ROLE) -> dict:
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None},
         "knowledge_used": [],
         "role": role,
+        "rows": {d: list(v) for d, v in (rows or {}).items()},
         "all_tables": [],
         "personal": {},
         "approval_reasons": [],
@@ -468,7 +471,7 @@ def build_graph(
     many = limits.candidates > 1
 
     async def call_tool(state: GraphState, name: str, arguments: dict) -> tuple[dict, list]:
-        output = await tools.call(name, arguments)
+        output = await tools.call(name, arguments, caller_of(state))
         record = {"name": name, "arguments": arguments, "result": summarise_output(name, output)}
         return output, state.get("tool_calls", []) + [record]
 
@@ -478,6 +481,13 @@ def build_graph(
     def role_of(state: GraphState):
         return policy.role(state.get("role") or DEFAULT_ROLE)
 
+    def caller_of(state: GraphState) -> Caller | None:
+        """Who a tool call is for. The server applies the rows and the group size."""
+        if policy is None:
+            return None
+        role = role_of(state)
+        return Caller(role.name, make_scope(state.get("rows", {})), role.min_group_size)
+
     def judge(state: GraphState, sql: str):
         """The policy's verdict on a query, None without a policy. Raises PolicyError."""
         if policy is None:
@@ -486,7 +496,8 @@ def build_graph(
             frozenset(t.lower() for t in state.get("all_tables", [])),
             {t: frozenset(cols) for t, cols in state.get("personal", {}).items()},
         )
-        return policy.check(sql, state.get("dialect") or "sqlite", role_of(state), catalog)
+        return policy.check(sql, state.get("dialect") or "sqlite", role_of(state), catalog,
+                            make_scope(state.get("rows", {})))
 
     def for_model(state: GraphState, result: dict) -> dict:
         """The result as a model may see it: personal data masked, for every role."""
@@ -579,7 +590,7 @@ def build_graph(
                 break
             sql = value_query(table, column, terms, dialect)
             try:
-                output = await tools.call("run_sql", {"sql": sql})
+                output = await tools.call("run_sql", {"sql": sql}, caller_of(state))
             except MCPToolError:
                 continue
             searched += 1
@@ -842,6 +853,8 @@ def build_graph(
             "rows": rows,
             "more_rows_exist": bool(result.get("truncated")) or len(all_rows) > len(rows),
         }
+        if result.get("note"):
+            payload["note"] = result["note"]
         content = f"Question: {state['question']}\n\nResult:\n" + json.dumps(payload, default=str)
         if state.get("doc_hits"):
             content += "\n\nDocument sections:\n" + "\n\n".join(format_docs(state["doc_hits"]))
@@ -1071,12 +1084,15 @@ class GraphResult(AgentResult):
     columns: list[str] = field(default_factory=list)
     rows: list[list] = field(default_factory=list)
     truncated: bool = False
+    dialect: str = ""
+    note: str = ""  # what the reader has to know about the rows, e.g. small groups left out
     approval_reasons: list[str] = field(default_factory=list)  # set when it waits for a human
     pending_sql: str = ""  # the query that waits
 
     def to_dict(self) -> dict:
         data = super().to_dict()
-        for name in ("columns", "rows", "truncated", "approval_reasons", "pending_sql"):
+        for name in ("columns", "rows", "truncated", "dialect", "note",
+                     "approval_reasons", "pending_sql"):
             data.pop(name)
         return data
 
@@ -1107,15 +1123,19 @@ class GraphAgent:
         return config
 
     async def arun(self, question: str, thread_id: str | None = None,
-                   callbacks: list | None = None, role: str = DEFAULT_ROLE) -> GraphResult:
+                   callbacks: list | None = None, role: str = DEFAULT_ROLE,
+                   rows: Scope | None = None) -> GraphResult:
         """Answer one question. A query that needs a human ends with status `needs_approval`;
-        `resume` continues it."""
+        `resume` continues it. `rows` narrows the rows of the role for this person."""
         thread_id = thread_id or uuid.uuid4().hex
         if self.policy is not None:
-            self.policy.role(role)  # an unknown role stops here, before any model call
+            # an unknown role stops here, before any model call
+            rows = narrow(self.policy.role(role).rows, rows or {})
+        elif rows:
+            raise ValueError("Limiting the rows needs a policy.")
         start = time.perf_counter()
         state = await self.graph.ainvoke(
-            turn_input(question, role), self._config(thread_id, callbacks)
+            turn_input(question, role, rows), self._config(thread_id, callbacks)
         )
         return self._finish(question, thread_id, state, start)
 
@@ -1186,6 +1206,8 @@ class GraphAgent:
             columns=list(data.get("columns", [])),
             rows=list(data.get("rows", [])),
             truncated=bool(data.get("truncated")),
+            dialect=state.get("dialect") or "sqlite",
+            note=str(data.get("note") or ""),
             approval_reasons=list(state.get("approval_reasons", [])),
             pending_sql=state.get("sql", "") if status == "needs_approval" else "",
         )

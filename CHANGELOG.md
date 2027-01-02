@@ -2,6 +2,16 @@
 
 The 0.x entries are development stages that were not tagged.
 
+## Unreleased
+
+- Row-level access: a role or a token can be limited to some rows, enforced by Postgres (`access.py`).
+- Minimum group size: totals about too few people are left out (`small_groups.py`).
+- Success metric: feedback buttons, repeated questions, `GET /quality` for admins (`success.py`).
+- Changed: the MCP server applies a role to every client, `analyst` by default, so personal columns are
+  hidden there too. Start it with `--role` for another one.
+- Changed: `MCP_URL` needs `MCP_CALLER_KEY`, the same on both sides.
+- Docs: design decisions, success metric, how to reproduce the main result.
+
 ## 1.0.0
 
 - Load a business's CSV files or Google Sheet, and check a Postgres login (`onboard.py`).
