@@ -1,6 +1,38 @@
-# Reproduce the main result
+# Reproduce the BIRD results
 
-Everything needed to get the 66.9% again, or to check it without calling a model.
+Everything needed to get the two BIRD numbers again, or to check them without calling a model. The main
+one is 59.0% on 349 held-out questions. The other is 66.9% on the 148 questions used during development.
+
+## The held-out result: 59.0%
+
+| | |
+|---|---|
+| Result | 59.0% (206 of 349), 95% interval 53.9% to 63.9% |
+| Questions | the 349 of BIRD mini-dev that are not in the first set: [`eval/bird_heldout_ids.txt`](../eval/bird_heldout_ids.txt) |
+| Code | commit `e80ef2c` |
+| Model, settings, metric | the same as in the table below |
+| Answers | [`results/bird_heldout_graph.jsonl`](../results/bird_heldout_graph.jsonl) |
+
+```bash
+python eval/analyze.py results/bird_heldout_graph.jsonl --out check.md
+```
+
+To run it again, follow the steps below on commit `e80ef2c` with the question file from
+[heldout-plan.md](heldout-plan.md). Please do not read its wrong answers to improve the agent: the set
+would stop being held out.
+
+## With corrected answers: 60.2%
+
+Download `data/arcwise_plat_sql_only_with_diff.json` from
+[uiuc-kang-lab/text_to_sql_benchmarks](https://github.com/uiuc-kang-lab/text_to_sql_benchmarks) (used here:
+commit `fe76604`) and BIRD mini-dev, then (no key needed):
+
+```bash
+python eval/rescore_bird.py results/bird_heldout_graph.jsonl --corrected <that file> \
+    --original <folder>/mini_dev_sqlite.json --db-dir <folder>/dev_databases --out check.md
+```
+
+## The development result: 66.9%
 
 | | |
 |---|---|
@@ -44,8 +76,9 @@ command shows the difference with its interval: as long as that includes zero, t
 
 ## Is it a fair number?
 
-Not fully. Three prompt rules were written after reading errors on these same questions. A run on 349
-unused questions is under way, with rules fixed in advance: [heldout-plan.md](heldout-plan.md).
+66.9% is not: three prompt rules were written after reading errors on these same questions. 59.0% is the
+fairer one, with unused questions and rules fixed in advance. Two limits remain: the 11 databases are the
+same in both sets, and BIRD is public, so the model may have seen it in training.
 
 ## The checks that need no model
 
