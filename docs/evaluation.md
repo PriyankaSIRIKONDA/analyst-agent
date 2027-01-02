@@ -62,6 +62,69 @@ parser check. The database role still refused the dangerous ones, and the parser
 
 ## Results
 
+### BIRD mini-dev: 349 held-out questions
+
+The main result. These questions played no part in building the agent, and the rules of the run were
+[published before it started](heldout-plan.md). It ran from 29 December 2026 to 2 January 2027 with the
+settings of `bird_graph` below.
+
+| Questions | `bird_heldout_graph` | 95% CI | `bird_graph`, development questions |
+|---|---|---|---|
+| All | **59.0% (206/349)** | [53.9%, 63.9%] | 66.9% (99/148) |
+| Simple | 69.4% (75/108) | | 90.0% (36/40) |
+| Moderate | 56.2% (99/176) | | 56.9% (41/72) |
+| Challenging | 49.2% (32/65) | | 61.1% (22/36) |
+| All, weighted to the difficulty mix of the first set | 58.1% | | 66.9% |
+
+- **It is 7.9 points below the first set**, 8.8 after weighting for difficulty. The 95% intervals of these
+  two differences are [-17.0, +1.5] and [-17.6, +0.2] points (the two sets resampled separately, 20,000
+  times). Both just include zero. So part of the gap can be chance, but it points the way one expects when
+  rules are tuned on the questions they are scored on.
+- **59.0% is the number to quote for new questions** on databases like these. 66.9% stays useful for
+  comparing engines on the same questions.
+- 134 of the 143 wrong answers ran and returned a different result. The other 9 gave no SQL result. There
+  were no model errors left in the file.
+- Median latency 12.0 s, US$0.0018 per question at list price.
+- **The errors have not been read.** Only the totals above were looked at, so this set can still be used
+  once more, for example to test one change decided in advance.
+
+Report: [`bird_heldout_graph.md`](../results/bird_heldout_graph.md), with the run file next to it.
+
+### BIRD mini-dev: the same answers with corrected gold queries
+
+[Jin et al. (VLDB 2026)](https://arxiv.org/abs/2601.08778) found annotation errors in 52.8% of BIRD mini-dev
+and released [corrected gold SQL](https://github.com/uiuc-kang-lab/text_to_sql_benchmarks). On 2 January
+2027 the saved answers were scored again with it. No model was called. This check was decided after the
+59.0% was known, so that number stays the main result.
+
+| Run | Questions | Original keys | Corrected keys |
+|---|---|---|---|
+| `bird_heldout_graph` | 349 | 59.0% | **60.2%** [55.3%, 65.3%] |
+| `bird_graph` | 148 | 66.9% | 63.5% [56.1%, 71.6%] |
+| `bird_accuracy` | 148 | 63.5% | 62.2% [54.1%, 69.6%] |
+| `bird_rules` | 148 | 58.8% | 54.1% [45.9%, 61.5%] |
+| `bird_full` | 148 | 54.1% | 54.1% [45.9%, 62.2%] |
+
+- **Wrong keys do not explain the held-out score.** 125 of its 349 keys changed: 24 wrong answers became
+  right and 20 right answers became wrong.
+- **The engine is still better than the first version:** +9.5 points [+2.0, +17.6], against +12.8 with the
+  original keys. Against the same loop with the same rules it is +9.5 [+3.4, +15.5].
+- **The prompt rules alone show no gain here:** +0.0 [-6.1, +7.4], against +4.7 with the original keys. They
+  were written from errors counted with the original keys, so they may have learned some of its mistakes.
+- **Much of the loss is on questions that the auditors reworded.** The corrected file changes the question or
+  the hint of 85 of the 349. The agent saw the original words, and got 22 of the 85 right with the original
+  keys. On the 264 left alone the score is 69.7% with the original
+  keys and 71.2% [65.5%, 76.5%] with the corrected ones. This is not a fairer headline: leaving out the
+  unclear questions also makes the set easier.
+- One corrected query did not run, so its original was kept. One development question asks for an age
+  "today", and its key gives another answer since 1 January. Where a key did not change, the score of the
+  day of the run is kept.
+
+Reports: [`bird_heldout_corrected.md`](../results/bird_heldout_corrected.md) and
+[`bird_dev_corrected.md`](../results/bird_dev_corrected.md), made by `eval/rescore_bird.py`. BIRD itself
+released a revised mini-dev in October 2026. These runs use the 2025 version, so they cannot be compared
+with scores on the new one.
+
 ### BIRD mini-dev: LangGraph engine and accuracy mode
 
 Three more runs on the same 148 questions, finished in December 2026, with the same model, metric, timeout and
@@ -96,7 +159,7 @@ Reports: [`bird_full_vs_graph.md`](../results/bird_full_vs_graph.md),
 - **These scores are not held out.** The answer-shape rules (select only the columns asked for, one row
   when one thing is asked, follow the hint's formula) were written after reading the errors of the
   November runs on these same questions. `bird_rules`, `bird_graph` and `bird_accuracy` all use them,
-  so their scores may be optimistic for new questions. The comparison between `bird_graph` and
+  so their scores may be optimistic for new questions: the held-out run above gave 59.0%. The comparison between `bird_graph` and
   `bird_rules` is fairer, because both have the rules.
 - **One gold query was rewritten for speed.** On SQLite 3.53 the gold query of `bird_518` takes 70 to 90
   seconds, over the 30-second limit. `MATERIALIZED` was added to its `WITH` clause; it returns the same

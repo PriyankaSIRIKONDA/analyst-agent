@@ -1,5 +1,9 @@
 # Plan for the held-out BIRD run
 
+> **Result, 2 January 2027: 59.0% (206 of 349), 95% CI [53.9%, 63.9%].** Weighted to the difficulty mix of
+> the first set: 58.1%. The run followed the rules below, and the errors have not been read. Details are in
+> [evaluation.md](evaluation.md). The plan below is unchanged since before the run.
+
 Written on 29 December 2026, before the first question of this run was sent to a model. The 66.9% in
 [evaluation.md](evaluation.md) is not held out: three prompt rules were written after reading errors on
 the same 148 questions. This run measures the same engine on questions that played no part in building it.

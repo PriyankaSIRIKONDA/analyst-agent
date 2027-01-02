@@ -11,6 +11,8 @@ The 0.x entries are development stages that were not tagged.
   hidden there too. Start it with `--role` for another one.
 - Changed: `MCP_URL` needs `MCP_CALLER_KEY`, the same on both sides.
 - Docs: design decisions, success metric, how to reproduce the main result.
+- Held-out BIRD result: 59.0% on 349 unused questions, against 66.9% on the development questions.
+- `eval/rescore_bird.py` scores saved BIRD runs again with corrected gold queries: 60.2% on the held-out set.
 
 ## 1.0.0
 

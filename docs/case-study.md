@@ -24,7 +24,8 @@ first version. They paid off by saying no: on 148 BIRD questions, neither the do
 repair changed accuracy measurably (54.1%, with intervals that include zero difference). On the demo
 shop the documents did matter, 20 right against 16. So the benefit is in business definitions that the
 schema does not hold, not in general SQL skill. Later, five drafts with a vote and a result check
-cost three times as much and gave no gain (63.5% against 66.9%), so that mode stays off.
+cost three times as much and gave no gain (63.5% against 66.9%), so that mode stays off. The last check
+was on my own number: on 349 questions the agent had never been tuned on, 66.9% became 59.0%.
 
 **The same path for every client.** The graph reaches the database through this repository's own MCP
 server. It costs a few milliseconds per call, and any other MCP client gets the same read-only guard.
@@ -57,13 +58,13 @@ documents answer has no real citation, it is replaced by "I could not find this"
 
 ## What is measured, and what is not
 
-Measured: BIRD and the first 20 demo questions with Gemini on the first engine, retrieval, the attack
-suites, row access against a database without the other rows, and the load test
-([evaluation.md](evaluation.md)). Not measured yet: the LangGraph engine with real models on the 60
+Measured: BIRD with Gemini on both engines, with a held-out set for the second, the first 20 demo
+questions with Gemini on the first engine, retrieval, the attack suites, row access against a database
+without the other rows, and the load test ([evaluation.md](evaluation.md)). Not measured yet: the LangGraph engine with real models on the 60
 demo questions, Gemini embeddings, any real client's data, and whether real users are helped. The
 [success metric](success-metric.md) for that is built, and its labels still need checking by hand.
 
 ## With more time
 
-Finish the [held-out run](heldout-plan.md), then a pilot with 3 to 5 people and about 200 answers labelled
-by hand, so that the success metric can be trusted. After that: a shared rate limiter for several instances, and masking names in free text.
+A pilot with 3 to 5 people and about 200 answers labelled by hand, so that the success metric can be
+trusted. After that: a shared rate limiter for several instances, and masking names in free text.

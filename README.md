@@ -41,7 +41,8 @@ path, from the first export to a measured accuracy, is in [docs/onboarding.md](d
 
 | Evaluation | Model | Result |
 |---|---|---|
-| BIRD mini-dev, 148 hard questions on 11 databases | gemini-3.5-flash-lite, LangGraph engine | 66.9%, 95% CI [58.8%, 75.0%] |
+| **BIRD mini-dev, 349 held-out questions on 11 databases** | gemini-3.5-flash-lite, LangGraph engine | **59.0%, 95% CI [53.9%, 63.9%]** |
+| BIRD mini-dev, the 148 questions used during development | gemini-3.5-flash-lite, LangGraph engine | 66.9%, 95% CI [58.8%, 75.0%] |
 | The same 148 questions, first version | gemini-3.5-flash-lite, v0 loop | 54.1%, 95% CI [45.9%, 62.2%] |
 | Demo shop, first 20 questions | gemini-3.5-flash-lite, v0 loop | 20/20 (16/20 without the documents) |
 | Demo shop, 28 questions, laptop CPU, offline | Qwen2.5-3B, v0 loop | 7/28 |
@@ -51,9 +52,14 @@ path, from the first export to a measured accuracy, is in [docs/onboarding.md](d
 | Load, one process, 100 users at once | none (scripted, 2.4 s of model time) | p50 3.5 s, p95 5.6 s, 0 errors |
 | LangGraph engine, 60 questions, Gemini and Mistral | | not run yet |
 
-On BIRD, three prompt rules in the new version were written after reading the first version's errors on
-these same questions, so 66.9% may be a little optimistic for new questions. A run on 349 unused
-questions is under way, with its rules [written down before it started](docs/heldout-plan.md).
+**59.0% is the number to expect on new questions.** Three prompt rules were written after reading errors
+on the 148 questions, so 66.9% was probably optimistic. The 349 others were never used before, and the
+rules of that run were [written down before it started](docs/heldout-plan.md).
+
+**Are the benchmark's own answers right?** Often not: researchers found errors in
+[52.8% of these questions](https://arxiv.org/abs/2601.08778). With their corrected answers the held-out
+score is 60.2%, so those errors do not explain it. The gain of the LangGraph engine over the first version
+holds too: +9.5 points, 95% CI [+2.0, +17.6].
 
 Method, reports and what went wrong: [docs/evaluation.md](docs/evaluation.md). To get the number
 again: [docs/reproduce.md](docs/reproduce.md).
@@ -184,6 +190,7 @@ eval/
     run_rag_eval.py   retrieval eval: hit@1, recall@k, MRR (no LLM)
     run_eval.py       runs the agent on a gold file (demo or BIRD), or the oracle smoke test
     score.py          execution match, strict and BIRD metrics
+    rescore_bird.py   scores saved BIRD runs again with corrected gold queries (no model)
     analyze.py        bootstrap CIs, paired comparison, status/failure/difficulty tables
     make_corrections.py  builds a correction memory from a baseline run's failures
     benchmark.py      client benchmark: check their questions, run, one-page report

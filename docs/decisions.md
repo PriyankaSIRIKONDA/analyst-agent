@@ -42,7 +42,9 @@ so the small groups never leave the database.
 ## 4. A graph with fixed steps instead of a free tool loop
 
 **Why:** in the first version 29 of 148 questions ran out of steps. With fixed steps none did, and the
-accuracy rose from 58.8% to 66.9% with the same prompt rules, at less than half the cost.
+accuracy rose from 58.8% to 66.9% with the same prompt rules, at less than half the cost. On 349
+held-out questions the graph scores 59.0%; the first version was not run on those. With corrected answer
+keys the graph still gains 9.5 points over the same rules in the loop.
 **Cost:** a question that needs two separate queries does not fit well.
 **Would change it:** real users who often ask such questions.
 
